@@ -1,0 +1,20 @@
+services:
+  mediscribe:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mediscribe-ai
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - NODE_ENV=production
+      - DEMO_MODE=true
+      - DB_PATH=/app/data/mediscribe.db
+      - COOKIE_SECURE=false
+    volumes:
+      - mediscribe_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  mediscribe_data:

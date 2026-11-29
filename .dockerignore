@@ -1,0 +1,25 @@
+# Ignore node_modules from local machine so Docker installs clean Linux builds
+node_modules
+client/node_modules
+server/node_modules
+
+# Ignore local build outputs
+client/dist
+server/public
+dist
+
+# Ignore local SQLite database files and runtime data
+data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+
+# Exclude environment files from Docker build context
+.env*
+
+# Ignore git and IDE files
+.git
+.github
+.vscode
+*.log

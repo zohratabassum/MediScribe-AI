@@ -1,0 +1,814 @@
+import { useState, useEffect } from 'react';
+import VoiceDictation from '../components/VoiceDictation.jsx';
+import PrescriptionPrintModal from '../components/PrescriptionPrintModal.jsx';
+
+export default function DoctorDashboard({ user, profile, onLogout }) {
+  const isVerified = profile?.verification_status === 'verified';
+  const affiliations = profile?.affiliations || [];
+
+  // Active hospital context
+  const [selectedHospitalId, setSelectedHospitalId] = useState(
+    affiliations[0]?.hospital_id || ''
+  );
+
+  // Patient search state
+  const [patientSearchQuery, setPatientSearchQuery] = useState('');
+  const [patients, setPatients] = useState([]);
+  const [loadingPatients, setLoadingPatients] = useState(false);
+  const [selectedPatient, setSelectedPatient] = useState(null);
+
+  // Active consultation state
+  const [activeConsultation, setActiveConsultation] = useState(null);
+  const [chiefComplaint, setChiefComplaint] = useState('');
+  const [diagnosis, setDiagnosis] = useState('');
+  const [transcript, setTranscript] = useState('');
+  const [extracting, setExtracting] = useState(false);
+  const [allergyWarnings, setAllergyWarnings] = useState([]);
+
+  // Prescription items & advice
+  const [prescriptionDraft, setPrescriptionDraft] = useState(null);
+  const [medicineItems, setMedicineItems] = useState([]);
+  const [generalAdvice, setGeneralAdvice] = useState('');
+  const [followUpDate, setFollowUpDate] = useState('');
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [approving, setApproving] = useState(false);
+  const [actionMessage, setActionMessage] = useState({ text: '', type: '' });
+
+  // Print view state
+  const [printModalData, setPrintModalData] = useState(null);
+
+  // Consultation history state
+  const [history, setHistory] = useState([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+
+  // Load patients when hospital changes
+  useEffect(() => {
+    if (!selectedHospitalId || !isVerified) return;
+    loadAccessiblePatients();
+    loadConsultationHistory();
+  }, [selectedHospitalId, isVerified]);
+
+  async function loadAccessiblePatients() {
+    setLoadingPatients(true);
+    try {
+      const res = await fetch(
+        `/api/consultations/patients?hospitalId=${selectedHospitalId}&query=${encodeURIComponent(patientSearchQuery)}`,
+        { credentials: 'include' }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        setPatients(data.patients || []);
+      }
+    } catch (_) {}
+    setLoadingPatients(false);
+  }
+
+  async function loadConsultationHistory() {
+    setLoadingHistory(true);
+    try {
+      const res = await fetch(
+        `/api/consultations/history?hospitalId=${selectedHospitalId}`,
+        { credentials: 'include' }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        setHistory(data.consultations || []);
+      }
+    } catch (_) {}
+    setLoadingHistory(false);
+  }
+
+  // Start new consultation
+  async function handleStartConsultation(patient) {
+    if (!isVerified) {
+      alert('Your doctor account is pending manual demonstration verification by a hospital administrator.');
+      return;
+    }
+    setActionMessage({ text: '', type: '' });
+    setSelectedPatient(patient);
+    setChiefComplaint('');
+    setDiagnosis('');
+    setTranscript('');
+    setMedicineItems([]);
+    setGeneralAdvice('Adequate rest, hydration, and diet as advised.');
+    setFollowUpDate('');
+    setAllergyWarnings([]);
+
+    try {
+      const res = await fetch('/api/consultations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          hospital_id: selectedHospitalId,
+          patient_id: patient.id,
+          chief_complaint: 'Outpatient Consultation'
+        })
+      });
+
+      if (!res.ok) {
+        const err = await res.json();
+        alert(err.error || 'Could not start consultation');
+        return;
+      }
+
+      const data = await res.json();
+      setActiveConsultation(data.consultation);
+      setPrescriptionDraft(null);
+    } catch (err) {
+      alert('Network error starting consultation');
+    }
+  }
+
+  // Extract from transcript
+  async function handleExtractFromTranscript() {
+    if (!transcript.trim()) return;
+    setExtracting(true);
+    setAllergyWarnings([]);
+    try {
+      const res = await fetch('/api/prescriptions/extract', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          transcript,
+          patient_id: selectedPatient?.id
+        })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setMedicineItems(data.extractedItems || []);
+        setAllergyWarnings(data.allergyWarnings || []);
+        setActionMessage({
+          text: `Extracted ${data.extractedItems?.length || 0} medicine suggestions. Review every field carefully.`,
+          type: 'info'
+        });
+      }
+    } catch (_) {}
+    setExtracting(false);
+  }
+
+  // Add empty medicine row
+  function handleAddMedicineRow() {
+    setMedicineItems([
+      ...medicineItems,
+      {
+        medicine_name: '',
+        strength: '',
+        dosage: '1 tablet',
+        frequency: 'Once daily (1-0-0)',
+        duration: '5 days',
+        instructions: 'After food'
+      }
+    ]);
+  }
+
+  function handleUpdateMedicineItem(index, field, value) {
+    const updated = [...medicineItems];
+    updated[index] = { ...updated[index], [field]: value };
+    setMedicineItems(updated);
+  }
+
+  function handleRemoveMedicineItem(index) {
+    setMedicineItems(medicineItems.filter((_, i) => i !== index));
+  }
+
+  // Save Prescription Draft
+  async function handleSaveDraft() {
+    if (!activeConsultation) return;
+    setSavingDraft(true);
+    setActionMessage({ text: '', type: '' });
+
+    try {
+      let res;
+      if (prescriptionDraft?.id) {
+        // Update existing draft
+        res = await fetch(`/api/prescriptions/${prescriptionDraft.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({
+            general_advice: generalAdvice,
+            follow_up_date: followUpDate,
+            transcript_text: transcript,
+            items: medicineItems
+          })
+        });
+      } else {
+        // Create new draft
+        res = await fetch('/api/prescriptions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({
+            consultation_id: activeConsultation.id,
+            hospital_id: selectedHospitalId,
+            patient_id: selectedPatient.id,
+            transcript_text: transcript,
+            general_advice: generalAdvice,
+            follow_up_date: followUpDate,
+            items: medicineItems
+          })
+        });
+      }
+
+      const data = await res.json();
+      if (!res.ok) {
+        setActionMessage({ text: data.error || 'Failed to save draft', type: 'error' });
+      } else {
+        setPrescriptionDraft(data.prescription);
+        setMedicineItems(data.items || []);
+        setActionMessage({ text: `Draft saved successfully (${data.prescription.prescription_number})`, type: 'success' });
+        loadConsultationHistory();
+      }
+    } catch (err) {
+      setActionMessage({ text: 'Error saving prescription draft', type: 'error' });
+    }
+    setSavingDraft(false);
+  }
+
+  // Approve & Digitally Sign
+  async function handleApprovePrescription() {
+    if (!prescriptionDraft?.id) {
+      alert('Please save the prescription draft first before approving.');
+      return;
+    }
+    if (medicineItems.length === 0) {
+      alert('Cannot approve an empty prescription. Add at least one medicine item.');
+      return;
+    }
+
+    const confirmed = window.confirm(
+      'Are you sure you want to approve and lock this prescription? Approved prescriptions cannot be altered.'
+    );
+    if (!confirmed) return;
+
+    setApproving(true);
+    try {
+      const res = await fetch(`/api/prescriptions/${prescriptionDraft.id}/approve`, {
+        method: 'POST',
+        credentials: 'include'
+      });
+      const data = await res.json();
+
+      if (!res.ok) {
+        alert(data.error || 'Could not approve prescription');
+      } else {
+        setPrescriptionDraft(data.prescription);
+        setActionMessage({ text: 'Prescription approved and locked. Opening print preview...', type: 'success' });
+        // Open print view
+        setPrintModalData(data);
+        loadConsultationHistory();
+      }
+    } catch (err) {
+      alert('Network error approving prescription');
+    }
+    setApproving(false);
+  }
+
+  // View / Print specific prescription from history
+  async function handleViewPrescription(prescriptionId) {
+    try {
+      const res = await fetch(`/api/prescriptions/${prescriptionId}`, {
+        credentials: 'include'
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setPrintModalData(data);
+      }
+    } catch (_) {}
+  }
+
+  const selectedHospital = affiliations.find((a) => a.hospital_id === selectedHospitalId) || affiliations[0];
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800">
+      {/* Top Navbar */}
+      <header className="border-b border-slate-200 bg-white shadow-sm">
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-3">
+            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-600 text-lg font-bold text-white">
+              ✚
+            </span>
+            <div>
+              <h1 className="text-lg font-bold text-slate-900 leading-tight">MediScribe AI</h1>
+              <p className="text-xs text-slate-500">Doctor Clinical Workspace</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-4">
+            <div className="text-right hidden sm:block">
+              <div className="text-sm font-semibold text-slate-900">{user.full_name}</div>
+              <div className="text-xs text-slate-500">{user.email}</div>
+            </div>
+            <button
+              onClick={onLogout}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm transition hover:bg-slate-100"
+            >
+              Log Out
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Container */}
+      <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 space-y-6">
+        {/* Doctor & Hospital Context Bar */}
+        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-xl font-bold text-slate-900">{user.full_name}</h2>
+                <span
+                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                    isVerified ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {isVerified ? '● Verified Doctor (Demo)' : '● Pending Verification'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-1">
+                {profile?.qualification || 'MBBS'} · {profile?.specialization || 'General Medicine'} · Council Reg: <span className="font-mono text-slate-700">{profile?.medical_reg_number}</span>
+              </p>
+            </div>
+
+            {/* Hospital Context Switcher */}
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-semibold text-slate-600">Active Hospital:</label>
+              <select
+                value={selectedHospitalId}
+                onChange={(e) => {
+                  setSelectedHospitalId(e.target.value);
+                  setActiveConsultation(null);
+                  setSelectedPatient(null);
+                }}
+                className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:border-blue-500"
+              >
+                {affiliations.map((aff) => (
+                  <option key={aff.id} value={aff.hospital_id}>
+                    {aff.hospital_name} ({aff.city})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {/* Verification Warning if unverified */}
+        {!isVerified && (
+          <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-800">
+            ⚠️ <strong>Doctor Verification Required:</strong> Your account is currently pending manual demonstration verification by a hospital administrator. Clinical actions (starting consultations, drafting, and approving prescriptions) are disabled until approved.
+          </div>
+        )}
+
+        {/* Consultation Workspace (When Active) */}
+        {activeConsultation && selectedPatient ? (
+          <div className="space-y-6">
+            {/* Consultation Header Banner */}
+            <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 shadow-sm">
+              <div>
+                <span className="text-[11px] font-bold text-blue-700 uppercase tracking-wider">Active Clinical Consultation</span>
+                <h3 className="text-lg font-bold text-slate-900 mt-0.5">
+                  Patient: {selectedPatient.full_name} <span className="font-mono text-sm text-slate-600">({selectedPatient.patient_code})</span>
+                </h3>
+                <div className="text-xs text-slate-600 mt-0.5 flex flex-wrap gap-3">
+                  <span>DOB: {selectedPatient.date_of_birth}</span>
+                  <span>Gender: {selectedPatient.gender}</span>
+                  <span>Blood: {selectedPatient.blood_group || 'N/A'}</span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => {
+                    if (window.confirm('Leave consultation? Any unsaved edits will be lost.')) {
+                      setActiveConsultation(null);
+                      setSelectedPatient(null);
+                    }
+                  }}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  Close Workspace
+                </button>
+              </div>
+            </div>
+
+            {/* Patient Allergy Alert Banner */}
+            {selectedPatient.allergies_json && selectedPatient.allergies_json !== '[]' && (
+              <div className="rounded-xl bg-red-50 border border-red-200 p-4 text-xs text-red-900 flex items-start gap-3">
+                <span className="text-lg">⚠️</span>
+                <div>
+                  <strong className="font-bold">Recorded Patient Allergies: </strong>
+                  <span>{selectedPatient.allergies_json}</span>
+                  <p className="mt-0.5 text-red-700 text-[11px]">
+                    Prescription extraction cross-checks against these documented allergies.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Conservative Allergy Warning Box from Extraction */}
+            {allergyWarnings.length > 0 && (
+              <div className="rounded-xl bg-amber-50 border-2 border-amber-400 p-4 text-xs text-amber-950 space-y-1">
+                <div className="font-bold text-amber-900 flex items-center gap-1.5">
+                  <span>🛑</span> Clinical Record Warning — Doctor Review Required:
+                </div>
+                {allergyWarnings.map((w, idx) => (
+                  <div key={idx} className="font-medium">
+                    • {w.warning}
+                  </div>
+                ))}
+                <div className="text-[11px] text-amber-800 pt-1 italic">
+                  Note: This warning is based on patient allergy records. Please exercise clinical discretion.
+                </div>
+              </div>
+            )}
+
+            {/* Voice Dictation Component */}
+            <VoiceDictation
+              transcript={transcript}
+              onTranscriptChange={setTranscript}
+              onExtract={handleExtractFromTranscript}
+              extracting={extracting}
+              patientId={selectedPatient.id}
+            />
+
+            {/* Prescription Draft Editor */}
+            <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-base font-bold text-slate-900">℞ Structured Prescription Draft</h3>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${
+                      prescriptionDraft?.status === 'approved'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {prescriptionDraft?.status === 'approved'
+                      ? '● Approved & Locked'
+                      : '● Draft (Requires Doctor Sign-Off)'}
+                  </span>
+                </div>
+
+                {prescriptionDraft?.status !== 'approved' && (
+                  <button
+                    type="button"
+                    onClick={handleAddMedicineRow}
+                    className="rounded-lg border border-blue-600 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 transition"
+                  >
+                    + Add Medicine Item
+                  </button>
+                )}
+              </div>
+
+              {actionMessage.text && (
+                <div
+                  className={`rounded-lg p-3 text-xs ${
+                    actionMessage.type === 'success'
+                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                      : actionMessage.type === 'error'
+                      ? 'bg-red-50 text-red-800 border border-red-200'
+                      : 'bg-blue-50 text-blue-800 border border-blue-200'
+                  }`}
+                >
+                  {actionMessage.text}
+                </div>
+              )}
+
+              {/* Medicine Table / Rows */}
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 bg-slate-50">
+                      <th className="py-2 px-3 font-semibold w-10">#</th>
+                      <th className="py-2 px-3 font-semibold">Medicine Name</th>
+                      <th className="py-2 px-3 font-semibold w-24">Strength</th>
+                      <th className="py-2 px-3 font-semibold w-28">Dosage</th>
+                      <th className="py-2 px-3 font-semibold w-36">Frequency</th>
+                      <th className="py-2 px-3 font-semibold w-24">Duration</th>
+                      <th className="py-2 px-3 font-semibold">Instructions</th>
+                      {prescriptionDraft?.status !== 'approved' && (
+                        <th className="py-2 px-3 font-semibold w-12 text-center">Action</th>
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {medicineItems.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="py-8 text-center text-slate-400">
+                          No medicines added yet. Speak into the microphone above or click "+ Add Medicine Item".
+                        </td>
+                      </tr>
+                    ) : (
+                      medicineItems.map((item, idx) => (
+                        <tr key={idx} className="hover:bg-slate-50/50">
+                          <td className="py-2 px-3 font-mono text-slate-400">{idx + 1}</td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="text"
+                              value={item.medicine_name}
+                              onChange={(e) => handleUpdateMedicineItem(idx, 'medicine_name', e.target.value)}
+                              disabled={prescriptionDraft?.status === 'approved'}
+                              placeholder="e.g. Paracetamol"
+                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 font-medium outline-none focus:border-blue-500"
+                            />
+                          </td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="text"
+                              value={item.strength}
+                              onChange={(e) => handleUpdateMedicineItem(idx, 'strength', e.target.value)}
+                              disabled={prescriptionDraft?.status === 'approved'}
+                              placeholder="650 mg"
+                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
+                            />
+                          </td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="text"
+                              value={item.dosage}
+                              onChange={(e) => handleUpdateMedicineItem(idx, 'dosage', e.target.value)}
+                              disabled={prescriptionDraft?.status === 'approved'}
+                              placeholder="1 tablet"
+                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
+                            />
+                          </td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="text"
+                              value={item.frequency}
+                              onChange={(e) => handleUpdateMedicineItem(idx, 'frequency', e.target.value)}
+                              disabled={prescriptionDraft?.status === 'approved'}
+                              placeholder="Twice daily (1-0-1)"
+                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
+                            />
+                          </td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="text"
+                              value={item.duration}
+                              onChange={(e) => handleUpdateMedicineItem(idx, 'duration', e.target.value)}
+                              disabled={prescriptionDraft?.status === 'approved'}
+                              placeholder="3 days"
+                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
+                            />
+                          </td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="text"
+                              value={item.instructions}
+                              onChange={(e) => handleUpdateMedicineItem(idx, 'instructions', e.target.value)}
+                              disabled={prescriptionDraft?.status === 'approved'}
+                              placeholder="After food"
+                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
+                            />
+                          </td>
+                          {prescriptionDraft?.status !== 'approved' && (
+                            <td className="py-2 px-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveMedicineItem(idx)}
+                                className="text-red-500 hover:text-red-700 font-bold text-sm px-1.5"
+                                title="Remove item"
+                              >
+                                ✕
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* General Advice & Follow-Up Date */}
+              <div className="grid gap-4 sm:grid-cols-2 pt-2 border-t border-slate-100">
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">
+                    General Clinical Advice / Diet Instructions:
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={generalAdvice}
+                    onChange={(e) => setGeneralAdvice(e.target.value)}
+                    disabled={prescriptionDraft?.status === 'approved'}
+                    className="w-full rounded-lg border border-slate-300 p-2 text-xs text-slate-800 outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">
+                    Suggested Follow-Up Date:
+                  </label>
+                  <input
+                    type="date"
+                    value={followUpDate}
+                    onChange={(e) => setFollowUpDate(e.target.value)}
+                    disabled={prescriptionDraft?.status === 'approved'}
+                    className="w-full rounded-lg border border-slate-300 p-2 text-xs text-slate-800 outline-none focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
+              {/* Action Buttons */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200">
+                <div className="text-xs text-slate-500 italic">
+                  * All fields must be verified by the doctor before approval.
+                </div>
+
+                <div className="flex items-center gap-3">
+                  {prescriptionDraft?.status !== 'approved' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleSaveDraft}
+                        disabled={savingDraft || medicineItems.length === 0}
+                        className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        {savingDraft ? 'Saving Draft...' : '💾 Save Draft'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleApprovePrescription}
+                        disabled={approving || !prescriptionDraft}
+                        className="rounded-lg bg-emerald-600 px-5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {approving ? 'Signing...' : '✓ Approve & Digitally Sign'}
+                      </button>
+                    </>
+                  )}
+
+                  {prescriptionDraft?.status === 'approved' && (
+                    <button
+                      type="button"
+                      onClick={() => handleViewPrescription(prescriptionDraft.id)}
+                      className="rounded-lg bg-blue-600 px-5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-blue-700"
+                    >
+                      🖨️ View &amp; Print Prescription
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          /* Normal Dashboard Flow: Patient Selection & History */
+          <div className="space-y-6">
+            {/* Find & Select Patient */}
+            <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Accessible Clinic Patients</h3>
+                  <p className="text-xs text-slate-500">
+                    Showing patients accessible at {selectedHospital?.hospital_name || 'selected hospital'}.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="Search by name, code, or phone..."
+                    value={patientSearchQuery}
+                    onChange={(e) => setPatientSearchQuery(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && loadAccessiblePatients()}
+                    className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-blue-500 w-64"
+                  />
+                  <button
+                    onClick={loadAccessiblePatients}
+                    className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-900"
+                  >
+                    Search
+                  </button>
+                </div>
+              </div>
+
+              {loadingPatients ? (
+                <div className="py-6 text-center text-xs text-slate-400">Loading patients...</div>
+              ) : patients.length === 0 ? (
+                <div className="rounded-lg bg-slate-50 p-6 text-center text-xs text-slate-500 border border-slate-200">
+                  No patients found for this hospital query.
+                </div>
+              ) : (
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {patients.map((pat) => (
+                    <div
+                      key={pat.id}
+                      className="rounded-xl border border-slate-200 p-4 transition hover:border-blue-400 hover:shadow-sm bg-white flex flex-col justify-between"
+                    >
+                      <div>
+                        <div className="flex items-start justify-between">
+                          <h4 className="font-bold text-slate-900 text-sm">{pat.full_name}</h4>
+                          <span className="font-mono text-xs font-semibold text-slate-500 bg-slate-100 px-2 py-0.5 rounded">
+                            {pat.patient_code}
+                          </span>
+                        </div>
+                        <div className="mt-2 text-xs text-slate-600 space-y-0.5">
+                          <div>DOB: {pat.date_of_birth} · {pat.gender}</div>
+                          <div>Blood: <span className="font-medium">{pat.blood_group || 'N/A'}</span></div>
+                          {pat.allergies_json && pat.allergies_json !== '[]' && (
+                            <div className="text-red-700 font-semibold text-[11px]">
+                              Allergies: {pat.allergies_json}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <button
+                        onClick={() => handleStartConsultation(pat)}
+                        disabled={!isVerified}
+                        className="mt-4 w-full rounded-lg bg-blue-600 py-1.5 text-xs font-semibold text-white transition hover:bg-blue-700 disabled:opacity-50"
+                      >
+                        Start Consultation
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Consultation History Table */}
+            <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
+              <h3 className="text-base font-bold text-slate-900">Recent Consultations at this Hospital</h3>
+              {loadingHistory ? (
+                <div className="py-4 text-center text-xs text-slate-400">Loading history...</div>
+              ) : history.length === 0 ? (
+                <div className="rounded-lg bg-slate-50 p-6 text-center text-xs text-slate-500 border border-slate-200">
+                  No consultation records at this hospital yet.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500 bg-slate-50">
+                        <th className="py-2.5 px-3 font-semibold">Date</th>
+                        <th className="py-2.5 px-3 font-semibold">Patient</th>
+                        <th className="py-2.5 px-3 font-semibold">Chief Complaint / Notes</th>
+                        <th className="py-2.5 px-3 font-semibold">Status</th>
+                        <th className="py-2.5 px-3 font-semibold">Prescription</th>
+                        <th className="py-2.5 px-3 font-semibold text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {history.map((h) => (
+                        <tr key={h.id} className="hover:bg-slate-50/50">
+                          <td className="py-2.5 px-3 text-slate-600">
+                            {new Date(h.started_at).toLocaleDateString()}
+                          </td>
+                          <td className="py-2.5 px-3 font-semibold text-slate-900">
+                            {h.patient_name} <span className="font-mono text-slate-400 font-normal">({h.patient_code})</span>
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600 max-w-xs truncate">
+                            {h.chief_complaint || 'General Checkup'}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <span
+                              className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                                h.status === 'completed' ? 'bg-emerald-100 text-emerald-800' : 'bg-blue-100 text-blue-800'
+                              }`}
+                            >
+                              {h.status}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            {h.prescription_number ? (
+                              <span className="font-mono text-[11px] font-medium text-slate-800">
+                                {h.prescription_number} ({h.prescription_status})
+                              </span>
+                            ) : (
+                              <span className="text-slate-400 italic">None</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            {h.prescription_id && (
+                              <button
+                                onClick={() => handleViewPrescription(h.prescription_id)}
+                                className="rounded border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                              >
+                                🖨️ View/Print
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Prescription Printable Modal */}
+      {printModalData && (
+        <PrescriptionPrintModal
+          prescriptionData={printModalData}
+          onClose={() => setPrintModalData(null)}
+        />
+      )}
+    </div>
+  );
+}

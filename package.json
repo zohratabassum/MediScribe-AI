@@ -1,0 +1,18 @@
+{
+  "name": "mediscribe-ai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MediScribe AI - Voice-first AI medical prescription and records management prototype (Build for Bharat Hackathon)",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "install:all": "npm install --prefix server && npm install --prefix client",
+    "dev:server": "npm run dev --prefix server",
+    "dev:client": "npm run dev --prefix client",
+    "build:client": "npm run build --prefix client",
+    "seed": "npm run seed --prefix server",
+    "start": "npm start --prefix server",
+    "test": "npm test --prefix server"
+  }
+}
