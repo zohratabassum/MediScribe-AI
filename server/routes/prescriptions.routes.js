@@ -1,82 +1,118 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
-import { requireAuth, requireVerifiedDoctor, checkDoctorHospitalAffiliation } from '../middleware/auth.js';
+import {
+  requireAuth,
+  requireVerifiedDoctor,
+  checkDoctorHospitalAffiliation,
+  findActivePatientConsent
+} from '../middleware/auth.js';
 
 const router = Router();
 
-/**
- * Helper to match spoken dosage in transcript.
- * Conservative rule matching; only extracts if explicitly dictated.
- * Never infers quantity from the dosage form.
- * Returns null if not explicitly detected.
- */
+function uniqueMatches(text, regex, format = (match) => match[0]) {
+  return [...new Set([...text.matchAll(regex)].map(format))];
+}
+
 function extractDosage(text) {
-  const match = text.match(/(\d+(?:\.\d+)?)\s*(tablets?|tabs?|capsules?|caps?|puffs?|drops?|teaspoons?|tsp|ml)\b/i);
-  if (match) {
-    const qty = match[1];
-    let unit = match[2].toLowerCase();
-    if (unit.startsWith('tab')) unit = Number(qty) > 1 ? 'tablets' : 'tablet';
-    else if (unit.startsWith('cap')) unit = Number(qty) > 1 ? 'capsules' : 'capsule';
-    else if (unit.startsWith('puff')) unit = Number(qty) > 1 ? 'puffs' : 'puff';
-    else if (unit.startsWith('drop')) unit = Number(qty) > 1 ? 'drops' : 'drop';
-    else if (unit.startsWith('tsp') || unit.startsWith('teaspoon')) unit = Number(qty) > 1 ? 'teaspoons' : 'teaspoon';
-    return `${qty} ${unit}`;
-  }
-  return null;
-}
-
-/**
- * Helper to match spoken frequency in transcript.
- * Conservative rule matching; never fabricates a frequency without evidence.
- * Returns null if not explicitly detected.
- */
-function extractFrequency(text) {
-  const lower = text.toLowerCase();
-  if (lower.includes('twice daily') || lower.includes('two times') || lower.includes('1-0-1') || lower.includes('bd') || lower.includes('subah shaam') || lower.includes('दिन में दो बार') || lower.includes('belagge mattu raatri')) {
-    return 'Twice daily (1-0-1)';
-  }
-  if (lower.includes('three times') || lower.includes('1-1-1') || lower.includes('tds') || lower.includes('subah dopahar shaam') || lower.includes('दिन में तीन बार')) {
-    return 'Three times daily (1-1-1)';
-  }
-  if (lower.includes('once daily') || lower.includes('once a day') || lower.includes('1-0-0') || lower.includes('od') || lower.includes('ek baar') || lower.includes('din me ek bar') || lower.includes('ondhu sala')) {
-    return 'Once daily (1-0-0)';
-  }
-  if (lower.includes('sos') || lower.includes('as needed') || lower.includes('jab zaroorat ho') || lower.includes('aavashyakategondu')) {
-    return 'SOS (as needed)';
-  }
-  return null;
-}
-
-/**
- * Helper to match spoken duration in transcript.
- * Returns null if not explicitly detected.
- */
-function extractDuration(text) {
-  const match = text.match(/(\d+)\s*(days?|weeks?|din|dina|दिन|ವಾರ)/i);
-  if (match) {
-    const num = match[1];
-    const unit = match[2].toLowerCase();
-    if (unit.startsWith('week') || unit.includes('ವಾರ')) {
-      return `${num} week${num > 1 ? 's' : ''}`;
+  const matches = uniqueMatches(
+    text,
+    /\b(\d+(?:\.\d+)?)\s*(tablets?|tabs?|capsules?|caps?|puffs?|drops?|teaspoons?|tsp|ml)\b/gi,
+    (match) => {
+      const quantity = match[1];
+      const spokenUnit = match[2].toLowerCase();
+      let unit = spokenUnit;
+      if (spokenUnit.startsWith('tab')) unit = Number(quantity) === 1 ? 'tablet' : 'tablets';
+      else if (spokenUnit.startsWith('cap')) unit = Number(quantity) === 1 ? 'capsule' : 'capsules';
+      else if (spokenUnit.startsWith('puff')) unit = Number(quantity) === 1 ? 'puff' : 'puffs';
+      else if (spokenUnit.startsWith('drop')) unit = Number(quantity) === 1 ? 'drop' : 'drops';
+      else if (spokenUnit.startsWith('tsp') || spokenUnit.startsWith('teaspoon')) {
+        unit = Number(quantity) === 1 ? 'teaspoon' : 'teaspoons';
+      }
+      return `${quantity} ${unit}`;
     }
-    return `${num} days`;
-  }
-  return null;
+  );
+  return matches.length === 1 ? matches[0] : '';
 }
 
-/**
- * Helper to match spoken instructions in transcript.
- * Returns empty/null if not detected.
- */
+function extractFrequency(text) {
+  const boundary = '(?<![\\p{L}\\p{N}])(?:';
+  const endBoundary = ')(?![\\p{L}\\p{N}])';
+  const cues = [
+    { pattern: new RegExp(`${boundary}three times (?:a )?day|three times daily|1-1-1|tds|subah dopahar shaam|din(?:e)? me(?:in)? teen baar|दिन में तीन बार${endBoundary}`, 'giu'), value: 'Three times daily (1-1-1)' },
+    { pattern: new RegExp(`${boundary}twice (?:a )?day|twice daily|two times (?:a )?day|1-0-1|bd|subah shaam|din(?:e)? me(?:in)? do baar|दिन में दो बार|ಬೆಳಗ್ಗೆ ಮತ್ತು ರಾತ್ರಿ${endBoundary}`, 'giu'), value: 'Twice daily (1-0-1)' },
+    { pattern: new RegExp(`${boundary}once (?:a )?day|once daily|1-0-0|od|ek baar|din(?:e)? me(?:in)? ek baar|ondhu sala|दिन में एक बार${endBoundary}`, 'giu'), value: 'Once daily (1-0-0)' },
+    { pattern: new RegExp(`${boundary}sos|as needed|when required|jab zaroorat ho|आवश्यकतानुसार|ಅಗತ್ಯವಿದ್ದಾಗ${endBoundary}`, 'giu'), value: 'SOS (as needed)' }
+  ];
+  const values = [];
+  for (const cue of cues) {
+    if (cue.pattern.test(text)) values.push(cue.value);
+    cue.pattern.lastIndex = 0;
+  }
+  const distinct = [...new Set(values)];
+  return distinct.length === 1 ? distinct[0] : '';
+}
+
+function extractDuration(text) {
+  const values = uniqueMatches(
+    text,
+    /(?<![\p{L}\p{N}])(\d+)\s*(days?|weeks?|din|dina|दिन|दिनों|ವಾರ|ವಾರಗಳು)(?![\p{L}\p{N}])/giu,
+    (match) => {
+      const quantity = match[1];
+      const unit = match[2].toLowerCase();
+      return unit.startsWith('week') || unit.includes('ವಾರ')
+        ? `${quantity} week${Number(quantity) === 1 ? '' : 's'}`
+        : `${quantity} days`;
+    }
+  );
+  return values.length === 1 ? values[0] : '';
+}
+
 function extractInstructions(text) {
   const lower = text.toLowerCase();
-  if (lower.includes('after food') || lower.includes('after meals') || lower.includes('khane ke baad') || lower.includes('ootada nantara') || lower.includes('खाने के बाद') || lower.includes('ಊಟದ ನಂತರ')) {
-    return 'After food';
+  const after = /(?<![\p{L}\p{N}])(?:after food|after meals|khane ke baad|ootada nantara|खाने के बाद|ಊಟದ ನಂತರ)(?![\p{L}\p{N}])/u.test(lower);
+  const before = /(?<![\p{L}\p{N}])(?:before food|empty stomach|khane se pehle|ootakkinta modalu|खाने से पहले|ಊಟಕ್ಕಿಂತ ಮೊದಲು)(?![\p{L}\p{N}])/u.test(lower);
+  if (after === before) return '';
+  return after ? 'After food' : 'Before food / Empty stomach';
+}
+
+function extractStrength(text) {
+  const matches = uniqueMatches(text, /\b\d+(?:\.\d+)?\s*(?:mg|mcg|g)\b/giu, (match) => match[0].replace(/\s+/g, ' '));
+  return matches.length === 1 ? matches[0] : '';
+}
+
+function escapeRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+}
+
+function findMedicineMentions(transcript, medicines) {
+  const mentions = [];
+  for (const medicine of medicines) {
+    let brands = [];
+    try {
+      brands = JSON.parse(medicine.brand_names_json);
+    } catch {}
+
+    const parentheticalNames = [...medicine.generic_name.matchAll(/\(([^)]+)\)/g)].map((match) => match[1]);
+    const aliases = [
+      medicine.generic_name,
+      medicine.generic_name.replace(/\s*\([^)]*\)/g, '').trim(),
+      ...medicine.generic_name.matchAll(/^([^(]+)/g).map((match) => match[1].trim()),
+      ...parentheticalNames,
+      ...brands
+    ].filter(Boolean);
+    const matches = [];
+    for (const alias of aliases) {
+      const regex = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegex(alias)}(?![\\p{L}\\p{N}])`, 'giu');
+      const match = regex.exec(transcript);
+      if (match) matches.push({ start: match.index, length: match[0].length });
+    }
+    if (matches.length) {
+      matches.sort((a, b) => a.start - b.start || b.length - a.length);
+      mentions.push({ ...matches[0], medicine, brands });
+    }
   }
-  if (lower.includes('before food') || lower.includes('empty stomach') || lower.includes('khane se pehle') || lower.includes('ootakkinta modalu') || lower.includes('खाने से पहले')) {
-    return 'Before food / Empty stomach';
-  }
-  return '';
+
+  return mentions.sort((a, b) => a.start - b.start);
 }
 
 /**
@@ -86,99 +122,89 @@ function extractInstructions(text) {
  * Explicitly marks fields for mandatory manual doctor review.
  */
 router.post('/extract', requireAuth, requireVerifiedDoctor, (req, res) => {
-  const { transcript = '', patient_id } = req.body ?? {};
+  const { transcript = '', patient_id, hospital_id } = req.body ?? {};
   const { db } = req.app.locals;
 
-  if (!transcript.trim()) {
+  if (typeof transcript !== 'string' || !transcript.trim()) {
     return res.status(400).json({ error: 'Transcript text is required for extraction' });
+  }
+  if (typeof hospital_id !== 'string' || !hospital_id || !db.prepare('SELECT id FROM hospitals WHERE id = ?').get(hospital_id)) {
+    return res.status(400).json({ error: 'A valid hospital_id is required for extraction' });
+  }
+  if (!checkDoctorHospitalAffiliation(db, req.doctorProfile.id, hospital_id)) {
+    return res.status(403).json({ error: 'Doctor is not actively affiliated with this hospital' });
   }
 
   // Load patient allergy records for conservative safety check
   let patientAllergies = [];
   if (patient_id) {
-    const patient = db.prepare('SELECT allergies_json FROM patient_profiles WHERE id = ?').get(patient_id);
+    const patient = db.prepare('SELECT id, primary_hospital_id, allergies_json FROM patient_profiles WHERE id = ?').get(patient_id);
+    if (!patient) return res.status(404).json({ error: 'Patient not found' });
+    const hasLocalEncounter = db.prepare(
+      'SELECT id FROM consultations WHERE patient_id = ? AND hospital_id = ? LIMIT 1'
+    ).get(patient_id, hospital_id);
+    const activeConsent = findActivePatientConsent(db, patient_id, hospital_id, req.doctorProfile.id);
+    if (patient.primary_hospital_id !== hospital_id && !hasLocalEncounter && !activeConsent) {
+      return res.status(403).json({ error: 'Patient is not accessible at this hospital' });
+    }
     if (patient?.allergies_json) {
       try {
-        patientAllergies = JSON.parse(patient.allergies_json);
-      } catch (_) {
-        patientAllergies = [];
-      }
+        const parsed = JSON.parse(patient.allergies_json);
+        patientAllergies = Array.isArray(parsed) ? parsed.filter((allergy) => typeof allergy === 'string') : [];
+      } catch {}
     }
   }
 
-  // Retrieve all reference medicines
+  // Match exact catalog names, then limit field extraction to that medicine’s transcript segment.
   const allMeds = db.prepare(
-    `SELECT id, generic_name, brand_names_json, active_ingredients, common_strengths_json, dosage_form, warnings, keywords
+    `SELECT id, generic_name, brand_names_json, active_ingredients
      FROM medicines`
   ).all();
 
-  const lowerTranscript = transcript.toLowerCase();
+  const mentions = findMedicineMentions(transcript, allMeds);
   const matchedMedicines = [];
   const allergyWarnings = [];
 
-  for (const med of allMeds) {
-    let brandNames = [];
-    try {
-      brandNames = JSON.parse(med.brand_names_json);
-    } catch (_) {
-      brandNames = [];
-    }
+  for (let index = 0; index < mentions.length; index += 1) {
+    const { medicine: med, brands, start } = mentions[index];
+    const end = mentions[index + 1]?.start ?? transcript.length;
+    const segment = transcript.slice(start, end);
+    const strength = extractStrength(segment);
+    const dosage = extractDosage(segment);
+    const frequency = extractFrequency(segment);
+    const duration = extractDuration(segment);
+    const instructions = extractInstructions(segment);
+    const missingFields = [];
+    if (!strength) missingFields.push('strength');
+    if (!dosage) missingFields.push('dosage');
+    if (!frequency) missingFields.push('frequency');
+    if (!duration) missingFields.push('duration');
 
-    // Check if generic name, brands, or keywords appear in transcript
-    const nameMatches = lowerTranscript.includes(med.generic_name.toLowerCase().split(' ')[0]);
-    const brandMatches = brandNames.some((b) => lowerTranscript.includes(b.toLowerCase().split(' ')[0]));
-    const keywordMatches = med.keywords ? med.keywords.split(' ').some((k) => k.length > 3 && lowerTranscript.includes(k.toLowerCase())) : false;
+    matchedMedicines.push({
+      medicine_id: med.id,
+      medicine_name: `${med.generic_name}${brands.length ? ` (${brands[0]})` : ''}`,
+      strength,
+      dosage,
+      frequency,
+      duration,
+      instructions,
+      needsReview: missingFields.length > 0,
+      missingFields
+    });
 
-    if (nameMatches || brandMatches || keywordMatches) {
-      // Pick common strength
-      let defaultStrength = '';
-      try {
-        const strengths = JSON.parse(med.common_strengths_json);
-        defaultStrength = strengths[0] || '';
-      } catch (_) {}
-
-      // Search if a specific strength number was mentioned nearby
-      const strengthMatch = transcript.match(new RegExp(`(\\d+\\s*(?:mg|mcg|g))`, 'i'));
-      const strength = strengthMatch ? strengthMatch[1] : defaultStrength || null;
-
-      const detectedDosage = extractDosage(transcript);
-      const detectedFreq = extractFrequency(transcript);
-      const detectedDuration = extractDuration(transcript);
-      const detectedInstructions = extractInstructions(transcript);
-
-      const missingFields = [];
-      if (!strength) missingFields.push('strength');
-      if (!detectedDosage) missingFields.push('dosage');
-      if (!detectedFreq) missingFields.push('frequency');
-      if (!detectedDuration) missingFields.push('duration');
-
-      matchedMedicines.push({
-        medicine_id: med.id,
-        medicine_name: `${med.generic_name}${brandNames.length > 0 ? ` (${brandNames[0]})` : ''}`,
-        strength: strength || '',
-        dosage: detectedDosage || '',
-        frequency: detectedFreq || '',
-        duration: detectedDuration || '',
-        instructions: detectedInstructions || '',
-        needsReview: missingFields.length > 0,
-        missingFields
-      });
-
-      // Conservative allergy comparison
-      for (const allergy of patientAllergies) {
-        const algLower = allergy.toLowerCase();
-        if (
-          med.active_ingredients.toLowerCase().includes(algLower) ||
-          med.generic_name.toLowerCase().includes(algLower) ||
-          (algLower.includes('penicillin') && med.active_ingredients.toLowerCase().includes('penicillin')) ||
-          (algLower.includes('sulfa') && med.active_ingredients.toLowerCase().includes('sulfa'))
-        ) {
-          allergyWarnings.push({
-            medicine_name: med.generic_name,
-            allergy_term: allergy,
-            warning: `Allergy Record Match: Patient is recorded as allergic to ${allergy}. Review ${med.generic_name} carefully before prescribing.`
-          });
-        }
+    for (const allergy of patientAllergies) {
+      const allergyLower = allergy.toLowerCase();
+      if (
+        med.active_ingredients.toLowerCase().includes(allergyLower) ||
+        med.generic_name.toLowerCase().includes(allergyLower) ||
+        (allergyLower.includes('penicillin') && med.active_ingredients.toLowerCase().includes('penicillin')) ||
+        (allergyLower.includes('sulfa') && med.active_ingredients.toLowerCase().includes('sulfa'))
+      ) {
+        allergyWarnings.push({
+          medicine_name: med.generic_name,
+          allergy_term: allergy,
+          warning: `Allergy Record Match: Patient is recorded as allergic to ${allergy}. Review ${med.generic_name} carefully before prescribing.`
+        });
       }
     }
   }
@@ -212,6 +238,12 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
   if (!consultation_id || !hospital_id || !patient_id) {
     return res.status(400).json({ error: 'consultation_id, hospital_id, and patient_id are required' });
   }
+  if (typeof hospital_id !== 'string' || typeof patient_id !== 'string' || typeof consultation_id !== 'string') {
+    return res.status(400).json({ error: 'consultation_id, hospital_id, and patient_id must be strings' });
+  }
+  if (!db.prepare('SELECT id FROM hospitals WHERE id = ?').get(hospital_id)) {
+    return res.status(400).json({ error: 'hospital_id must identify an existing hospital' });
+  }
 
   // 1. Verify doctor affiliation at target hospital
   const affiliation = checkDoctorHospitalAffiliation(db, req.doctorProfile.id, hospital_id);
@@ -229,6 +261,9 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
   }
   if (consultation.doctor_id !== req.doctorProfile.id || consultation.hospital_id !== hospital_id) {
     return res.status(403).json({ error: 'Consultation does not match doctor or hospital authorization' });
+  }
+  if (consultation.patient_id !== patient_id) {
+    return res.status(400).json({ error: 'patient_id must match the linked consultation' });
   }
 
   const prescriptionId = crypto.randomUUID();
@@ -378,6 +413,9 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
  */
 router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
   const { db } = req.app.locals;
+  if (req.body?.doctor_verified !== true) {
+    return res.status(400).json({ error: 'Doctor verification is required before approving this prescription' });
+  }
 
   const rx = db.prepare('SELECT * FROM prescriptions WHERE id = ?').get(req.params.id);
   if (!rx) {
@@ -505,30 +543,49 @@ router.get('/:id', requireAuth, (req, res) => {
     return res.status(404).json({ error: 'Prescription not found' });
   }
 
-  // Authorization check:
-  // - Doctors: must be the prescribing doctor or actively affiliated with the hospital
-  // - Patients: must be the patient to whom the prescription belongs
-  // - Hospital Admin: must be the admin of the hospital where the prescription was created
+  let remoteConsent = null;
+  // A doctor’s selected hospital context is authoritative and must be a real,
+  // actively affiliated hospital. Remote records require current patient consent.
   if (req.user.role === 'doctor') {
-    const docProfile = db.prepare('SELECT id FROM doctor_profiles WHERE user_id = ?').get(req.user.id);
-    if (!docProfile || (docProfile.id !== rx.doctor_id && !checkDoctorHospitalAffiliation(db, docProfile.id, rx.hospital_id))) {
+    const docProfile = db.prepare('SELECT id, verification_status FROM doctor_profiles WHERE user_id = ?').get(req.user.id);
+    const { hospitalId } = req.query;
+    const hospital = typeof hospitalId === 'string'
+      ? db.prepare('SELECT id FROM hospitals WHERE id = ?').get(hospitalId)
+      : null;
+    if (!hospital) {
+      return res.status(400).json({ error: 'A valid hospitalId query parameter is required' });
+    }
+    if (!docProfile || docProfile.verification_status !== 'verified' || !checkDoctorHospitalAffiliation(db, docProfile.id, hospitalId)) {
       return res.status(403).json({ error: 'Access denied: You are not authorized to view this prescription' });
+    }
+    if (hospitalId !== rx.hospital_id) {
+      remoteConsent = findActivePatientConsent(db, rx.patient_id, hospitalId, docProfile.id);
+      if (!remoteConsent || rx.status !== 'approved') {
+        return res.status(403).json({ error: 'Active consent is required to view this cross-hospital prescription' });
+      }
+    } else if (rx.status !== 'approved' && rx.doctor_id !== docProfile.id) {
+      return res.status(403).json({ error: 'Only the prescribing doctor can access this draft' });
     }
   } else if (req.user.role === 'patient') {
     const patProfile = db.prepare('SELECT id FROM patient_profiles WHERE user_id = ?').get(req.user.id);
-    if (!patProfile || patProfile.id !== rx.patient_id) {
+    if (!patProfile || patProfile.id !== rx.patient_id || rx.status !== 'approved') {
       return res.status(403).json({ error: 'Access denied: You are not authorized to view this prescription' });
     }
   } else if (req.user.role === 'hospital_admin') {
     const hosp = db.prepare('SELECT id FROM hospitals WHERE id = ? AND admin_user_id = ?').get(rx.hospital_id, req.user.id);
-    if (!hosp) {
+    if (!hosp || (req.query.hospitalId && req.query.hospitalId !== rx.hospital_id)) {
       return res.status(403).json({ error: 'Access denied to this hospital record' });
     }
+  } else {
+    return res.status(403).json({ error: 'Access denied to this prescription' });
   }
 
   const items = db.prepare('SELECT * FROM prescription_items WHERE prescription_id = ? ORDER BY sort_order ASC').all(rx.id);
   const hospital = db.prepare('SELECT id, name, registration_number, address, city, state, phone, default_print_header FROM hospitals WHERE id = ?').get(rx.hospital_id);
-  const patient = db.prepare('SELECT id, patient_code, full_name, date_of_birth, gender, blood_group, allergies_json, chronic_conditions_json FROM patient_profiles WHERE id = ?').get(rx.patient_id);
+  const patientFields = remoteConsent?.scope === 'prescriptions_only'
+    ? 'id, patient_code, full_name'
+    : 'id, patient_code, full_name, date_of_birth, gender, blood_group, allergies_json, chronic_conditions_json';
+  const patient = db.prepare(`SELECT ${patientFields} FROM patient_profiles WHERE id = ?`).get(rx.patient_id);
   const doctor = db.prepare(
     `SELECT u.full_name, dp.medical_reg_number, dp.specialization, dp.qualification
      FROM doctor_profiles dp
@@ -536,7 +593,12 @@ router.get('/:id', requireAuth, (req, res) => {
      WHERE dp.id = ?`
   ).get(rx.doctor_id);
 
-  return res.json({ prescription: rx, items, hospital, patient, doctor });
+  const prescription = { ...rx };
+  if (remoteConsent?.scope === 'prescriptions_only') {
+    delete prescription.transcript_text;
+    delete prescription.general_advice;
+  }
+  return res.json({ prescription, items, hospital, patient, doctor });
 });
 
 /**
@@ -545,13 +607,63 @@ router.get('/:id', requireAuth, (req, res) => {
  */
 router.get('/consultation/:consultationId', requireAuth, (req, res) => {
   const { db } = req.app.locals;
+  const consultation = db.prepare(
+    'SELECT id, doctor_id, hospital_id, patient_id, status FROM consultations WHERE id = ?'
+  ).get(req.params.consultationId);
+  if (!consultation) {
+    return res.status(404).json({ error: 'Consultation not found' });
+  }
+
+  let remoteConsent = null;
+  const doctorProfile = req.user.role === 'doctor'
+    ? db.prepare('SELECT id, verification_status FROM doctor_profiles WHERE user_id = ?').get(req.user.id)
+    : null;
+  if (req.user.role === 'doctor') {
+    const { hospitalId } = req.query;
+    const hospital = typeof hospitalId === 'string'
+      ? db.prepare('SELECT id FROM hospitals WHERE id = ?').get(hospitalId)
+      : null;
+    if (!hospital) return res.status(400).json({ error: 'A valid hospitalId query parameter is required' });
+    if (!doctorProfile || doctorProfile.verification_status !== 'verified' || !checkDoctorHospitalAffiliation(db, doctorProfile.id, hospitalId)) {
+      return res.status(403).json({ error: 'Access denied to this consultation' });
+    }
+    if (hospitalId !== consultation.hospital_id) {
+      remoteConsent = findActivePatientConsent(db, consultation.patient_id, hospitalId, doctorProfile.id);
+      if (!remoteConsent || consultation.status !== 'completed') {
+        return res.status(403).json({ error: 'Active consent is required to view this consultation record' });
+      }
+    }
+  } else if (req.user.role === 'patient') {
+    const patient = db.prepare('SELECT id FROM patient_profiles WHERE user_id = ?').get(req.user.id);
+    if (!patient || patient.id !== consultation.patient_id || consultation.status !== 'completed') {
+      return res.status(403).json({ error: 'Access denied to this consultation' });
+    }
+  } else if (req.user.role === 'hospital_admin') {
+    const hospital = db.prepare(
+      'SELECT id FROM hospitals WHERE id = ? AND admin_user_id = ?'
+    ).get(consultation.hospital_id, req.user.id);
+    if (!hospital || (req.query.hospitalId && req.query.hospitalId !== consultation.hospital_id)) {
+      return res.status(403).json({ error: 'Access denied to this consultation' });
+    }
+  } else {
+    return res.status(403).json({ error: 'Access denied to this consultation' });
+  }
+
   const rx = db.prepare('SELECT * FROM prescriptions WHERE consultation_id = ?').get(req.params.consultationId);
-  if (!rx) {
+  if (!rx || (req.user.role === 'patient' && rx.status !== 'approved') || (remoteConsent && rx.status !== 'approved')) {
     return res.json({ prescription: null, items: [] });
+  }
+  if (req.user.role === 'doctor' && rx.status !== 'approved' && rx.doctor_id !== doctorProfile?.id) {
+    return res.status(403).json({ error: 'Only the prescribing doctor can access this draft' });
   }
 
   const items = db.prepare('SELECT * FROM prescription_items WHERE prescription_id = ? ORDER BY sort_order ASC').all(rx.id);
-  return res.json({ prescription: rx, items });
+  const prescription = { ...rx };
+  if (remoteConsent?.scope === 'prescriptions_only') {
+    delete prescription.transcript_text;
+    delete prescription.general_advice;
+  }
+  return res.json({ prescription, items });
 });
 
 export default router;

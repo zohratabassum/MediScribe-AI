@@ -9,6 +9,7 @@ import { seedDatabase } from './db/seed.js';
 import authRoutes from './routes/auth.routes.js';
 import consultationRoutes from './routes/consultations.routes.js';
 import prescriptionRoutes from './routes/prescriptions.routes.js';
+import patientRoutes from './routes/patients.routes.js';
 
 export async function createApp(customConfig = {}) {
   const config = loadConfig(customConfig);
@@ -34,6 +35,7 @@ export async function createApp(customConfig = {}) {
   app.use('/api/auth', authRoutes);
   app.use('/api/consultations', consultationRoutes);
   app.use('/api/prescriptions', prescriptionRoutes);
+  app.use('/api/patients', patientRoutes);
 
   // Healthcheck endpoint used by Docker and readiness tests
   app.get('/api/health', (req, res) => {

@@ -45,6 +45,11 @@ export function requireAuth(req, res, next) {
     return res.status(403).json({ error: 'Account is deactivated' });
   }
 
+  if (!['doctor', 'patient', 'hospital_admin'].includes(user.role)) {
+    res.clearCookie(COOKIE_NAME);
+    return res.status(403).json({ error: 'Account role is not authorized' });
+  }
+
   // Confirm the role stored in the token still matches the DB
   // (guards against role changes between token issuance and this request)
   if (user.role !== payload.role) {
@@ -120,6 +125,21 @@ export function checkDoctorHospitalAffiliation(db, doctorProfileId, hospitalId) 
     `SELECT id, department, affiliation_status FROM doctor_hospitals
      WHERE doctor_id = ? AND hospital_id = ? AND affiliation_status = 'active'`
   ).get(doctorProfileId, hospitalId) || null;
+}
+
+export function findActivePatientConsent(db, patientId, hospitalId, doctorProfileId, now = new Date().toISOString()) {
+  return db.prepare(`
+    SELECT id, scope, expires_at, status
+    FROM patient_consents
+    WHERE patient_id = ?
+      AND granted_to_hospital_id = ?
+      AND status = 'active'
+      AND (granted_to_doctor_id = ? OR granted_to_doctor_id IS NULL)
+      AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
+      AND scope IN ('full_history', 'prescriptions_only')
+    ORDER BY granted_at DESC
+    LIMIT 1
+  `).get(patientId, hospitalId, doctorProfileId, now) || null;
 }
 
 export { COOKIE_NAME };

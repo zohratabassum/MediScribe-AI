@@ -2,6 +2,15 @@ import { useState, useEffect } from 'react';
 import VoiceDictation from '../components/VoiceDictation.jsx';
 import PrescriptionPrintModal from '../components/PrescriptionPrintModal.jsx';
 
+function readableList(value) {
+  if (!value) return '';
+  try {
+    const parsed = JSON.parse(value);
+    if (Array.isArray(parsed)) return parsed.filter(Boolean).join(', ');
+  } catch {}
+  return value;
+}
+
 export default function DoctorDashboard({ user, profile, onLogout }) {
   const isVerified = profile?.verification_status === 'verified';
   const affiliations = profile?.affiliations || [];
@@ -40,6 +49,12 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
   // Consultation history state
   const [history, setHistory] = useState([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
+
+  // Patient Medical History (Cross-hospital / longitudinal view) state
+  const [patientHistory, setPatientHistory] = useState(null);
+  const [loadingPatientHistory, setLoadingPatientHistory] = useState(false);
+  const [patientHistoryError, setPatientHistoryError] = useState('');
+  const [showHistorySection, setShowHistorySection] = useState(true);
 
   // Load patients when hospital changes
   useEffect(() => {
@@ -115,9 +130,35 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       const data = await res.json();
       setActiveConsultation(data.consultation);
       setPrescriptionDraft(null);
+
+      // Load patient medical history (handles cross-hospital consent check)
+      loadPatientMedicalHistory(patient.id, selectedHospitalId);
     } catch (err) {
       alert('Network error starting consultation');
     }
+  }
+
+  // Load longitudinal patient history & cross-hospital records
+  async function loadPatientMedicalHistory(patientId, hospitalId) {
+    setLoadingPatientHistory(true);
+    setPatientHistoryError('');
+    setPatientHistory(null);
+    try {
+      const res = await fetch(
+        `/api/consultations/patient-history/${patientId}?hospitalId=${hospitalId}`,
+        { credentials: 'include' }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        setPatientHistory(data);
+      } else {
+        const err = await res.json();
+        setPatientHistoryError(err.error || 'Unable to retrieve medical history');
+      }
+    } catch (_) {
+      setPatientHistoryError('Network error retrieving patient history');
+    }
+    setLoadingPatientHistory(false);
   }
 
   // Extract from transcript
@@ -132,7 +173,8 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
         credentials: 'include',
         body: JSON.stringify({
           transcript,
-          patient_id: selectedPatient?.id
+          patient_id: selectedPatient?.id,
+          hospital_id: selectedHospitalId
         })
       });
       if (res.ok) {
@@ -244,7 +286,7 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
     }
 
     const confirmed = window.confirm(
-      'Are you sure you want to approve and lock this prescription? Approved prescriptions cannot be altered.'
+      'Have you personally reviewed and verified every medicine, strength, dosage, frequency, duration, and instruction? Confirm to digitally approve and lock this prescription.'
     );
     if (!confirmed) return;
 
@@ -252,7 +294,9 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
     try {
       const res = await fetch(`/api/prescriptions/${prescriptionDraft.id}/approve`, {
         method: 'POST',
-        credentials: 'include'
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ doctor_verified: true })
       });
       const data = await res.json();
 
@@ -274,7 +318,7 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
   // View / Print specific prescription from history
   async function handleViewPrescription(prescriptionId) {
     try {
-      const res = await fetch(`/api/prescriptions/${prescriptionId}`, {
+      const res = await fetch(`/api/prescriptions/${prescriptionId}?hospitalId=${encodeURIComponent(selectedHospitalId)}`, {
         credentials: 'include'
       });
       if (res.ok) {
@@ -293,7 +337,7 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
     setActionMessage({ text: '', type: '' });
     try {
       // 1. Fetch prescription details (including items, patient, hospital)
-      const res = await fetch(`/api/prescriptions/${prescriptionId}`, {
+      const res = await fetch(`/api/prescriptions/${prescriptionId}?hospitalId=${encodeURIComponent(selectedHospitalId)}`, {
         credentials: 'include'
       });
       if (!res.ok) {
@@ -312,9 +356,10 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       // 2. Fetch full consultation details
       let consult = null;
       try {
-        const consultRes = await fetch(`/api/consultations/${consultationId || rx.consultation_id}`, {
-          credentials: 'include'
-        });
+        const consultRes = await fetch(
+          `/api/consultations/${consultationId || rx.consultation_id}?hospitalId=${encodeURIComponent(selectedHospitalId)}`,
+          { credentials: 'include' }
+        );
         if (consultRes.ok) {
           const cData = await consultRes.json();
           consult = cData.consultation;
@@ -341,6 +386,9 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       setGeneralAdvice(rx.general_advice || '');
       setFollowUpDate(rx.follow_up_date || '');
       setAllergyWarnings([]);
+
+      // Load patient medical history
+      loadPatientMedicalHistory(data.patient.id, rx.hospital_id);
 
       // 4. Restore medicine items with missingFields & needsReview state
       const restoredItems = (data.items || []).map((it) => {
@@ -487,13 +535,110 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
                 <span className="text-lg">⚠️</span>
                 <div>
                   <strong className="font-bold">Recorded Patient Allergies: </strong>
-                  <span>{selectedPatient.allergies_json}</span>
+                  <span>{readableList(selectedPatient.allergies_json)}</span>
                   <p className="mt-0.5 text-red-700 text-[11px]">
                     Prescription extraction cross-checks against these documented allergies.
                   </p>
                 </div>
               </div>
             )}
+
+            {/* Patient Medical History & Cross-Hospital Consent Section */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                    <span>📋</span> Patient Medical &amp; Prescription History
+                  </h3>
+                  {patientHistory?.scope && (
+                    <span className="rounded-full bg-teal-50 border border-teal-200 px-2 py-0.5 text-[10px] font-bold text-teal-800">
+                      Scope: {patientHistory.scope === 'full_history'
+                        ? 'Full History'
+                        : patientHistory.scope === 'prescriptions_only'
+                          ? 'Prescriptions Only'
+                          : 'Local Hospital Records Only'}
+                    </span>
+                  )}
+                  {patientHistory?.hasActiveConsent && (
+                    <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                      ✓ Active Cross-Hospital Consent
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowHistorySection(!showHistorySection)}
+                  className="text-xs font-semibold text-blue-600 hover:text-blue-800"
+                >
+                  {showHistorySection ? 'Hide History ▲' : 'Show History ▼'}
+                </button>
+              </div>
+
+              {showHistorySection && (
+                <div>
+                  {loadingPatientHistory ? (
+                    <div className="py-4 text-center text-xs text-slate-400">Loading patient records...</div>
+                  ) : patientHistoryError ? (
+                    <div className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 flex items-start gap-2">
+                      <span className="text-base">🔒</span>
+                      <div>
+                        <strong>Cross-Hospital Consent Notice: </strong>
+                        <span>{patientHistoryError}</span>
+                        <p className="text-[11px] text-amber-800 mt-0.5">
+                          Cross-hospital medical records remain private until the patient explicitly grants access via their Patient Portal.
+                        </p>
+                      </div>
+                    </div>
+                  ) : !patientHistory || patientHistory.prescriptions?.length === 0 ? (
+                    <div className="rounded-lg bg-slate-50 p-4 text-center text-xs text-slate-500 border border-slate-200">
+                      No prior approved prescriptions found for this patient.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="text-xs text-slate-500">
+                        {patientHistory.prescriptions.length} prior approved prescription{patientHistory.prescriptions.length === 1 ? '' : 's'} across authorized facilities:
+                      </div>
+
+                      <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                        {patientHistory.prescriptions.map((rx) => (
+                          <div
+                            key={rx.id}
+                            className="rounded-lg border border-slate-200 bg-slate-50/50 p-3 text-xs space-y-1.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-1">
+                              <div>
+                                <span className="font-mono font-bold text-slate-800">{rx.prescription_number}</span>
+                                <span className="text-slate-500 ml-2">· {rx.hospital_name} ({rx.hospital_city})</span>
+                              </div>
+                              <div className="text-slate-600 text-[11px]">
+                                Prescribed by <span className="font-semibold text-slate-800">{rx.doctor_name}</span> on{' '}
+                                <strong>{new Date(rx.approved_at || rx.created_at).toLocaleDateString()}</strong>
+                              </div>
+                            </div>
+
+                            <div className="text-[11px]">
+                              <strong className="text-slate-700">Prescribed: </strong>
+                              {rx.items?.map((it, idx) => (
+                                <span key={idx} className="mr-3 text-slate-800">
+                                  • {it.medicine_name} {it.strength ? `(${it.strength})` : ''} - {it.dosage || ''} {it.frequency || ''} ({it.duration || ''})
+                                </span>
+                              ))}
+                            </div>
+
+                            {rx.general_advice && (
+                              <div className="text-[11px] text-slate-600 italic">
+                                Advice: {rx.general_advice}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
 
             {/* Conservative Allergy Warning Box from Extraction */}
             {allergyWarnings.length > 0 && (
@@ -824,7 +969,7 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
                           <div>Blood: <span className="font-medium">{pat.blood_group || 'N/A'}</span></div>
                           {pat.allergies_json && pat.allergies_json !== '[]' && (
                             <div className="text-red-700 font-semibold text-[11px]">
-                              Allergies: {pat.allergies_json}
+                              Allergies: {readableList(pat.allergies_json)}
                             </div>
                           )}
                         </div>

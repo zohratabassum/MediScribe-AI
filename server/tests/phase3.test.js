@@ -178,11 +178,16 @@ test('Phase 3: Verified doctor consultation lifecycle, voice extraction, prescri
 
     // 5. Test Voice Extraction & Allergy Warning
     // Note: Aarav Sharma has penicillin allergy. Let's test extraction on transcript with Augmentin for Aarav!
+    db.prepare(`
+      INSERT INTO patient_consents (id, patient_id, granted_to_hospital_id, scope, status, granted_at, expires_at)
+      VALUES ('consent-phase3-extraction', '00000000-0000-4000-8000-000000000601', ?, 'full_history', 'active', ?, '2030-01-01T00:00:00.000Z')
+    `).run(hospitalId, new Date().toISOString());
     const extractRes = await apiFetch(`${baseUrl}/api/prescriptions/extract`, {
       method: 'POST',
       body: {
         transcript: 'Patient has high fever and infection. Prescribing Augmentin 625 mg twice daily for 5 days after food and Dolo 650 mg SOS for 3 days.',
-        patient_id: '00000000-0000-4000-8000-000000000601' // Aarav Sharma (Penicillin allergy)
+        patient_id: '00000000-0000-4000-8000-000000000601', // Aarav Sharma (Penicillin allergy)
+        hospital_id: hospitalId
       },
       cookie
     });
@@ -255,6 +260,7 @@ test('Phase 3: Verified doctor consultation lifecycle, voice extraction, prescri
     // 8. Approve Prescription (Mandatory Doctor Sign-off)
     const approveRes = await apiFetch(`${baseUrl}/api/prescriptions/${rxDraft.id}/approve`, {
       method: 'POST',
+      body: { doctor_verified: true },
       cookie
     });
     assert.equal(approveRes.status, 200);
@@ -264,7 +270,7 @@ test('Phase 3: Verified doctor consultation lifecycle, voice extraction, prescri
     assert.equal(approvedRx.safety_warnings_acknowledged, 1);
 
     // Linked consultation should now be completed
-    const consultCheck = await apiFetch(`${baseUrl}/api/consultations/${consultation.id}`, { cookie });
+    const consultCheck = await apiFetch(`${baseUrl}/api/consultations/${consultation.id}?hospitalId=${hospitalId}`, { cookie });
     assert.equal(consultCheck.json.consultation.status, 'completed');
 
     // 9. Verify Immutability: Editing an approved prescription must fail with 409 Conflict
@@ -303,7 +309,8 @@ test('Phase 3 Regression: Extraction review placeholders, incomplete draft persi
       method: 'POST',
       body: {
         transcript: 'Patient needs Paracetamol 650 mg.',
-        patient_id: patientId
+        patient_id: patientId,
+        hospital_id: hospitalId
       },
       cookie
     });
@@ -323,7 +330,8 @@ test('Phase 3 Regression: Extraction review placeholders, incomplete draft persi
       method: 'POST',
       body: {
         transcript: 'Prescribing Paracetamol 650 mg 1 tablet twice daily for 5 days after food.',
-        patient_id: patientId
+        patient_id: patientId,
+        hospital_id: hospitalId
       },
       cookie
     });
@@ -368,7 +376,7 @@ test('Phase 3 Regression: Extraction review placeholders, incomplete draft persi
     const rxId = draftRes.json.prescription.id;
 
     // Retrieve and verify missing fields persist as empty strings (never fabricated placeholders)
-    const getRx = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}`, { cookie });
+    const getRx = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}?hospitalId=${hospitalId}`, { cookie });
     assert.equal(getRx.status, 200);
     const retrievedItem = getRx.json.items[0];
     assert.equal(retrievedItem.frequency, '');
@@ -378,6 +386,7 @@ test('Phase 3 Regression: Extraction review placeholders, incomplete draft persi
     // Scenario E: Attempt to approve an incomplete prescription (must be blocked 400)
     const failApprove = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}/approve`, {
       method: 'POST',
+      body: { doctor_verified: true },
       cookie
     });
     assert.equal(failApprove.status, 400, 'Cannot approve prescription with missing clinical fields');
@@ -403,9 +412,17 @@ test('Phase 3 Regression: Extraction review placeholders, incomplete draft persi
     assert.equal(updateRx.status, 200);
     assert.equal(updateRx.json.items[0].frequency, 'Twice daily (1-0-1)');
 
+    const approvalWithoutVerification = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}/approve`, {
+      method: 'POST',
+      body: { doctor_verified: false },
+      cookie
+    });
+    assert.equal(approvalWithoutVerification.status, 400, 'Doctor verification must be explicit');
+
     // Now approval must succeed
     const succeedApprove = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}/approve`, {
       method: 'POST',
+      body: { doctor_verified: true },
       cookie
     });
     assert.equal(succeedApprove.status, 200);
