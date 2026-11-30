@@ -155,10 +155,10 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       {
         medicine_name: '',
         strength: '',
-        dosage: '1 tablet',
-        frequency: 'Once daily (1-0-0)',
-        duration: '5 days',
-        instructions: 'After food'
+        dosage: '',
+        frequency: '',
+        duration: '',
+        instructions: ''
       }
     ]);
   }
@@ -166,6 +166,11 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
   function handleUpdateMedicineItem(index, field, value) {
     const updated = [...medicineItems];
     updated[index] = { ...updated[index], [field]: value };
+    // Clear field from missingFields if user filled it
+    if (updated[index].missingFields && value && value.trim()) {
+      updated[index].missingFields = updated[index].missingFields.filter(f => f !== field);
+      updated[index].needsReview = updated[index].missingFields.length > 0;
+    }
     setMedicineItems(updated);
   }
 
@@ -277,6 +282,89 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
         setPrintModalData(data);
       }
     } catch (_) {}
+  }
+
+  // Resume Draft functionality: reopens an existing unapproved draft in the consultation workspace
+  async function handleResumeDraft(prescriptionId, consultationId) {
+    if (!isVerified) {
+      alert('Your doctor account is pending manual demonstration verification by a hospital administrator.');
+      return;
+    }
+    setActionMessage({ text: '', type: '' });
+    try {
+      // 1. Fetch prescription details (including items, patient, hospital)
+      const res = await fetch(`/api/prescriptions/${prescriptionId}`, {
+        credentials: 'include'
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        alert(err.error || 'Could not load prescription draft');
+        return;
+      }
+      const data = await res.json();
+      const rx = data.prescription;
+
+      if (rx.status === 'approved') {
+        alert('This prescription is already approved and locked.');
+        return;
+      }
+
+      // 2. Fetch full consultation details
+      let consult = null;
+      try {
+        const consultRes = await fetch(`/api/consultations/${consultationId || rx.consultation_id}`, {
+          credentials: 'include'
+        });
+        if (consultRes.ok) {
+          const cData = await consultRes.json();
+          consult = cData.consultation;
+        }
+      } catch (_) {}
+
+      // Fallback consultation object if fetch failed
+      if (!consult) {
+        consult = {
+          id: rx.consultation_id,
+          hospital_id: rx.hospital_id,
+          doctor_id: rx.doctor_id,
+          patient_id: rx.patient_id,
+          status: 'in_progress',
+          chief_complaint: 'Outpatient Consultation'
+        };
+      }
+
+      // 3. Set patient & workspace state
+      setSelectedPatient(data.patient);
+      setActiveConsultation(consult);
+      setPrescriptionDraft(rx);
+      setTranscript(rx.transcript_text || '');
+      setGeneralAdvice(rx.general_advice || '');
+      setFollowUpDate(rx.follow_up_date || '');
+      setAllergyWarnings([]);
+
+      // 4. Restore medicine items with missingFields & needsReview state
+      const restoredItems = (data.items || []).map((it) => {
+        const missing = [];
+        if (!it.medicine_name?.trim()) missing.push('name');
+        if (!it.dosage?.trim()) missing.push('dosage');
+        if (!it.frequency?.trim()) missing.push('frequency');
+        if (!it.duration?.trim()) missing.push('duration');
+        return {
+          ...it,
+          needsReview: missing.length > 0,
+          missingFields: missing
+        };
+      });
+      setMedicineItems(restoredItems);
+
+      setActionMessage({
+        text: `Resumed draft ${rx.prescription_number}. You can complete missing fields, edit items, or approve.`,
+        type: 'info'
+      });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      alert('Error loading draft for editing');
+    }
   }
 
   const selectedHospital = affiliations.find((a) => a.hospital_id === selectedHospitalId) || affiliations[0];
@@ -488,6 +576,7 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
                       <th className="py-2 px-3 font-semibold w-36">Frequency</th>
                       <th className="py-2 px-3 font-semibold w-24">Duration</th>
                       <th className="py-2 px-3 font-semibold">Instructions</th>
+                      <th className="py-2 px-3 font-semibold w-24 text-center">Review Status</th>
                       {prescriptionDraft?.status !== 'approved' && (
                         <th className="py-2 px-3 font-semibold w-12 text-center">Action</th>
                       )}
@@ -496,88 +585,113 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
                   <tbody className="divide-y divide-slate-100">
                     {medicineItems.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="py-8 text-center text-slate-400">
+                        <td colSpan={9} className="py-8 text-center text-slate-400">
                           No medicines added yet. Speak into the microphone above or click "+ Add Medicine Item".
                         </td>
                       </tr>
                     ) : (
-                      medicineItems.map((item, idx) => (
-                        <tr key={idx} className="hover:bg-slate-50/50">
-                          <td className="py-2 px-3 font-mono text-slate-400">{idx + 1}</td>
-                          <td className="py-2 px-2">
-                            <input
-                              type="text"
-                              value={item.medicine_name}
-                              onChange={(e) => handleUpdateMedicineItem(idx, 'medicine_name', e.target.value)}
-                              disabled={prescriptionDraft?.status === 'approved'}
-                              placeholder="e.g. Paracetamol"
-                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 font-medium outline-none focus:border-blue-500"
-                            />
-                          </td>
-                          <td className="py-2 px-2">
-                            <input
-                              type="text"
-                              value={item.strength}
-                              onChange={(e) => handleUpdateMedicineItem(idx, 'strength', e.target.value)}
-                              disabled={prescriptionDraft?.status === 'approved'}
-                              placeholder="650 mg"
-                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
-                            />
-                          </td>
-                          <td className="py-2 px-2">
-                            <input
-                              type="text"
-                              value={item.dosage}
-                              onChange={(e) => handleUpdateMedicineItem(idx, 'dosage', e.target.value)}
-                              disabled={prescriptionDraft?.status === 'approved'}
-                              placeholder="1 tablet"
-                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
-                            />
-                          </td>
-                          <td className="py-2 px-2">
-                            <input
-                              type="text"
-                              value={item.frequency}
-                              onChange={(e) => handleUpdateMedicineItem(idx, 'frequency', e.target.value)}
-                              disabled={prescriptionDraft?.status === 'approved'}
-                              placeholder="Twice daily (1-0-1)"
-                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
-                            />
-                          </td>
-                          <td className="py-2 px-2">
-                            <input
-                              type="text"
-                              value={item.duration}
-                              onChange={(e) => handleUpdateMedicineItem(idx, 'duration', e.target.value)}
-                              disabled={prescriptionDraft?.status === 'approved'}
-                              placeholder="3 days"
-                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
-                            />
-                          </td>
-                          <td className="py-2 px-2">
-                            <input
-                              type="text"
-                              value={item.instructions}
-                              onChange={(e) => handleUpdateMedicineItem(idx, 'instructions', e.target.value)}
-                              disabled={prescriptionDraft?.status === 'approved'}
-                              placeholder="After food"
-                              className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
-                            />
-                          </td>
-                          {prescriptionDraft?.status !== 'approved' && (
-                            <td className="py-2 px-2 text-center">
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveMedicineItem(idx)}
-                                className="text-red-500 hover:text-red-700 font-bold text-sm px-1.5"
-                                title="Remove item"
-                              >
-                                ✕
-                              </button>
+                      medicineItems.map((item, idx) => {
+                        const isMissingAny = !item.medicine_name?.trim() || !item.dosage?.trim() || !item.frequency?.trim() || !item.duration?.trim();
+                        const needsReview = item.needsReview || isMissingAny;
+                        const missingList = item.missingFields?.length > 0 ? item.missingFields : [
+                          !item.medicine_name?.trim() ? 'name' : null,
+                          !item.dosage?.trim() ? 'dosage' : null,
+                          !item.frequency?.trim() ? 'frequency' : null,
+                          !item.duration?.trim() ? 'duration' : null
+                        ].filter(Boolean);
+
+                        return (
+                          <tr key={idx} className={`hover:bg-slate-50/50 ${needsReview ? 'bg-amber-50/30' : ''}`}>
+                            <td className="py-2 px-3 font-mono text-slate-400">{idx + 1}</td>
+                            <td className="py-2 px-2">
+                              <input
+                                type="text"
+                                value={item.medicine_name || ''}
+                                onChange={(e) => handleUpdateMedicineItem(idx, 'medicine_name', e.target.value)}
+                                disabled={prescriptionDraft?.status === 'approved'}
+                                placeholder="e.g. Paracetamol"
+                                className={`w-full rounded border p-1.5 text-xs text-slate-800 font-medium outline-none focus:border-blue-500 ${!item.medicine_name?.trim() ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200'}`}
+                              />
                             </td>
-                          )}
-                        </tr>
-                      ))
+                            <td className="py-2 px-2">
+                              <input
+                                type="text"
+                                value={item.strength || ''}
+                                onChange={(e) => handleUpdateMedicineItem(idx, 'strength', e.target.value)}
+                                disabled={prescriptionDraft?.status === 'approved'}
+                                placeholder="e.g. 650 mg"
+                                className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
+                              />
+                            </td>
+                            <td className="py-2 px-2">
+                              <input
+                                type="text"
+                                value={item.dosage || ''}
+                                onChange={(e) => handleUpdateMedicineItem(idx, 'dosage', e.target.value)}
+                                disabled={prescriptionDraft?.status === 'approved'}
+                                placeholder="e.g. 1 tablet"
+                                className={`w-full rounded border p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500 ${!item.dosage?.trim() ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200'}`}
+                              />
+                            </td>
+                            <td className="py-2 px-2">
+                              <input
+                                type="text"
+                                value={item.frequency || ''}
+                                onChange={(e) => handleUpdateMedicineItem(idx, 'frequency', e.target.value)}
+                                disabled={prescriptionDraft?.status === 'approved'}
+                                placeholder="e.g. Twice daily (1-0-1)"
+                                className={`w-full rounded border p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500 ${!item.frequency?.trim() ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200'}`}
+                              />
+                            </td>
+                            <td className="py-2 px-2">
+                              <input
+                                type="text"
+                                value={item.duration || ''}
+                                onChange={(e) => handleUpdateMedicineItem(idx, 'duration', e.target.value)}
+                                disabled={prescriptionDraft?.status === 'approved'}
+                                placeholder="e.g. 3 days"
+                                className={`w-full rounded border p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500 ${!item.duration?.trim() ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200'}`}
+                              />
+                            </td>
+                            <td className="py-2 px-2">
+                              <input
+                                type="text"
+                                value={item.instructions || ''}
+                                onChange={(e) => handleUpdateMedicineItem(idx, 'instructions', e.target.value)}
+                                disabled={prescriptionDraft?.status === 'approved'}
+                                placeholder="e.g. After food"
+                                className="w-full rounded border border-slate-200 p-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
+                              />
+                            </td>
+                            <td className="py-2 px-2 text-center">
+                              {needsReview ? (
+                                <span
+                                  className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800"
+                                  title={`Missing: ${missingList.join(', ')}`}
+                                >
+                                  ⚠️ Needs Review
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                                  ✓ Complete
+                                </span>
+                              )}
+                            </td>
+                            {prescriptionDraft?.status !== 'approved' && (
+                              <td className="py-2 px-2 text-center">
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveMedicineItem(idx)}
+                                  className="text-red-500 hover:text-red-700 font-bold text-sm px-1.5"
+                                  title="Remove item"
+                                >
+                                  ✕
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -783,12 +897,33 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
                           </td>
                           <td className="py-2.5 px-3 text-right">
                             {h.prescription_id && (
-                              <button
-                                onClick={() => handleViewPrescription(h.prescription_id)}
-                                className="rounded border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-100"
-                              >
-                                🖨️ View/Print
-                              </button>
+                              <div className="flex items-center justify-end gap-1.5">
+                                {h.prescription_status === 'draft' ? (
+                                  <>
+                                    <button
+                                      onClick={() => handleResumeDraft(h.prescription_id, h.id)}
+                                      className="rounded bg-blue-600 px-2.5 py-1 text-xs font-semibold text-white shadow-sm transition hover:bg-blue-700"
+                                      title="Reopen saved draft to edit and complete"
+                                    >
+                                      ✏️ Resume Draft
+                                    </button>
+                                    <button
+                                      onClick={() => handleViewPrescription(h.prescription_id)}
+                                      className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                      title="Preview draft"
+                                    >
+                                      Preview
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    onClick={() => handleViewPrescription(h.prescription_id)}
+                                    className="rounded border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                                  >
+                                    🖨️ View/Print
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </td>
                         </tr>

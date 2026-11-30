@@ -5,8 +5,30 @@ import { requireAuth, requireVerifiedDoctor, checkDoctorHospitalAffiliation } fr
 const router = Router();
 
 /**
+ * Helper to match spoken dosage in transcript.
+ * Conservative rule matching; only extracts if explicitly dictated.
+ * Never infers quantity from the dosage form.
+ * Returns null if not explicitly detected.
+ */
+function extractDosage(text) {
+  const match = text.match(/(\d+(?:\.\d+)?)\s*(tablets?|tabs?|capsules?|caps?|puffs?|drops?|teaspoons?|tsp|ml)\b/i);
+  if (match) {
+    const qty = match[1];
+    let unit = match[2].toLowerCase();
+    if (unit.startsWith('tab')) unit = Number(qty) > 1 ? 'tablets' : 'tablet';
+    else if (unit.startsWith('cap')) unit = Number(qty) > 1 ? 'capsules' : 'capsule';
+    else if (unit.startsWith('puff')) unit = Number(qty) > 1 ? 'puffs' : 'puff';
+    else if (unit.startsWith('drop')) unit = Number(qty) > 1 ? 'drops' : 'drop';
+    else if (unit.startsWith('tsp') || unit.startsWith('teaspoon')) unit = Number(qty) > 1 ? 'teaspoons' : 'teaspoon';
+    return `${qty} ${unit}`;
+  }
+  return null;
+}
+
+/**
  * Helper to match spoken frequency in transcript.
  * Conservative rule matching; never fabricates a frequency without evidence.
+ * Returns null if not explicitly detected.
  */
 function extractFrequency(text) {
   const lower = text.toLowerCase();
@@ -22,11 +44,12 @@ function extractFrequency(text) {
   if (lower.includes('sos') || lower.includes('as needed') || lower.includes('jab zaroorat ho') || lower.includes('aavashyakategondu')) {
     return 'SOS (as needed)';
   }
-  return '[Review frequency]';
+  return null;
 }
 
 /**
  * Helper to match spoken duration in transcript.
+ * Returns null if not explicitly detected.
  */
 function extractDuration(text) {
   const match = text.match(/(\d+)\s*(days?|weeks?|din|dina|दिन|ವಾರ)/i);
@@ -38,11 +61,12 @@ function extractDuration(text) {
     }
     return `${num} days`;
   }
-  return '[Review duration]';
+  return null;
 }
 
 /**
  * Helper to match spoken instructions in transcript.
+ * Returns empty/null if not detected.
  */
 function extractInstructions(text) {
   const lower = text.toLowerCase();
@@ -52,7 +76,7 @@ function extractInstructions(text) {
   if (lower.includes('before food') || lower.includes('empty stomach') || lower.includes('khane se pehle') || lower.includes('ootakkinta modalu') || lower.includes('खाने से पहले')) {
     return 'Before food / Empty stomach';
   }
-  return 'As advised by doctor';
+  return '';
 }
 
 /**
@@ -115,16 +139,29 @@ router.post('/extract', requireAuth, requireVerifiedDoctor, (req, res) => {
 
       // Search if a specific strength number was mentioned nearby
       const strengthMatch = transcript.match(new RegExp(`(\\d+\\s*(?:mg|mcg|g))`, 'i'));
-      const strength = strengthMatch ? strengthMatch[1] : defaultStrength || '[Specify strength]';
+      const strength = strengthMatch ? strengthMatch[1] : defaultStrength || null;
+
+      const detectedDosage = extractDosage(transcript);
+      const detectedFreq = extractFrequency(transcript);
+      const detectedDuration = extractDuration(transcript);
+      const detectedInstructions = extractInstructions(transcript);
+
+      const missingFields = [];
+      if (!strength) missingFields.push('strength');
+      if (!detectedDosage) missingFields.push('dosage');
+      if (!detectedFreq) missingFields.push('frequency');
+      if (!detectedDuration) missingFields.push('duration');
 
       matchedMedicines.push({
         medicine_id: med.id,
         medicine_name: `${med.generic_name}${brandNames.length > 0 ? ` (${brandNames[0]})` : ''}`,
-        strength: strength,
-        dosage: med.dosage_form.includes('Inhaler') ? '2 puffs' : '1 tablet',
-        frequency: extractFrequency(transcript),
-        duration: extractDuration(transcript),
-        instructions: extractInstructions(transcript)
+        strength: strength || '',
+        dosage: detectedDosage || '',
+        frequency: detectedFreq || '',
+        duration: detectedDuration || '',
+        instructions: detectedInstructions || '',
+        needsReview: missingFields.length > 0,
+        missingFields
       });
 
       // Conservative allergy comparison
@@ -237,10 +274,10 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
           item.medicine_id || null,
           item.medicine_name.trim(),
           item.strength || '',
-          item.dosage || '1 tablet',
-          item.frequency || 'Once daily (1-0-0)',
-          item.duration || '5 days',
-          item.instructions || 'After food',
+          item.dosage || '',
+          item.frequency || '',
+          item.duration || '',
+          item.instructions || '',
           sortOrder++
         );
       }
@@ -313,10 +350,10 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
           item.medicine_id || null,
           item.medicine_name.trim(),
           item.strength || '',
-          item.dosage || '1 tablet',
-          item.frequency || 'Once daily',
-          item.duration || '5 days',
-          item.instructions || 'After food',
+          item.dosage || '',
+          item.frequency || '',
+          item.duration || '',
+          item.instructions || '',
           sortOrder++
         );
       }
@@ -365,6 +402,34 @@ router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
   const items = db.prepare('SELECT * FROM prescription_items WHERE prescription_id = ?').all(rx.id);
   if (items.length === 0) {
     return res.status(400).json({ error: 'Cannot approve an empty prescription. Add at least one medicine item.' });
+  }
+
+  // Validate that all medicine items have clinically required fields completed before approval
+  const incompleteItems = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const missing = [];
+    if (!it.medicine_name || !it.medicine_name.trim()) missing.push('medicine name');
+    if (!it.dosage || !it.dosage.trim()) missing.push('dosage');
+    if (!it.frequency || !it.frequency.trim()) missing.push('frequency');
+    if (!it.duration || !it.duration.trim()) missing.push('duration');
+
+    // Also guard against any old placeholder texts if previously saved
+    const isPlaceholder = (val) => val && /review|specify/i.test(val);
+    if (isPlaceholder(it.dosage) || isPlaceholder(it.frequency) || isPlaceholder(it.duration)) {
+      missing.push('valid clinical values (review placeholders must be replaced)');
+    }
+
+    if (missing.length > 0) {
+      incompleteItems.push(`Item #${i + 1} (${it.medicine_name || 'Unnamed'}): missing ${missing.join(', ')}`);
+    }
+  }
+
+  if (incompleteItems.length > 0) {
+    return res.status(400).json({
+      error: `Cannot approve prescription with incomplete medicine details. All clinically required fields (dosage, frequency, duration) must be completed by the doctor before approval:\n${incompleteItems.join('\n')}`,
+      incompleteItems
+    });
   }
 
   const now = new Date().toISOString();
@@ -429,7 +494,8 @@ router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
 /**
  * GET /api/prescriptions/:id
  * Fetches prescription details, items, and linked hospital/doctor/patient records
- * for preview and @media print rendering.
+ * for preview, edit/resume, and @media print rendering.
+ * Enforces ownership and hospital affiliation authorization.
  */
 router.get('/:id', requireAuth, (req, res) => {
   const { db } = req.app.locals;
@@ -439,9 +505,30 @@ router.get('/:id', requireAuth, (req, res) => {
     return res.status(404).json({ error: 'Prescription not found' });
   }
 
+  // Authorization check:
+  // - Doctors: must be the prescribing doctor or actively affiliated with the hospital
+  // - Patients: must be the patient to whom the prescription belongs
+  // - Hospital Admin: must be the admin of the hospital where the prescription was created
+  if (req.user.role === 'doctor') {
+    const docProfile = db.prepare('SELECT id FROM doctor_profiles WHERE user_id = ?').get(req.user.id);
+    if (!docProfile || (docProfile.id !== rx.doctor_id && !checkDoctorHospitalAffiliation(db, docProfile.id, rx.hospital_id))) {
+      return res.status(403).json({ error: 'Access denied: You are not authorized to view this prescription' });
+    }
+  } else if (req.user.role === 'patient') {
+    const patProfile = db.prepare('SELECT id FROM patient_profiles WHERE user_id = ?').get(req.user.id);
+    if (!patProfile || patProfile.id !== rx.patient_id) {
+      return res.status(403).json({ error: 'Access denied: You are not authorized to view this prescription' });
+    }
+  } else if (req.user.role === 'hospital_admin') {
+    const hosp = db.prepare('SELECT id FROM hospitals WHERE id = ? AND admin_user_id = ?').get(rx.hospital_id, req.user.id);
+    if (!hosp) {
+      return res.status(403).json({ error: 'Access denied to this hospital record' });
+    }
+  }
+
   const items = db.prepare('SELECT * FROM prescription_items WHERE prescription_id = ? ORDER BY sort_order ASC').all(rx.id);
   const hospital = db.prepare('SELECT id, name, registration_number, address, city, state, phone, default_print_header FROM hospitals WHERE id = ?').get(rx.hospital_id);
-  const patient = db.prepare('SELECT id, patient_code, full_name, date_of_birth, gender, blood_group, allergies_json FROM patient_profiles WHERE id = ?').get(rx.patient_id);
+  const patient = db.prepare('SELECT id, patient_code, full_name, date_of_birth, gender, blood_group, allergies_json, chronic_conditions_json FROM patient_profiles WHERE id = ?').get(rx.patient_id);
   const doctor = db.prepare(
     `SELECT u.full_name, dp.medical_reg_number, dp.specialization, dp.qualification
      FROM doctor_profiles dp

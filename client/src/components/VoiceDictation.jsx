@@ -6,6 +6,7 @@ export default function VoiceDictation({ transcript, onTranscriptChange, onExtra
   const [speechSupported, setSpeechSupported] = useState(true);
   const [permissionError, setPermissionError] = useState('');
   const recognitionRef = useRef(null);
+  const processedFinalIndicesRef = useRef(new Set());
 
   const sampleDictations = [
     {
@@ -38,18 +39,37 @@ export default function VoiceDictation({ transcript, onTranscriptChange, onExtra
     recognition.interimResults = true;
     recognition.lang = selectedLanguage;
 
+
     recognition.onresult = (event) => {
-      let currentTranscript = '';
+      let finalizedText = '';
+
       for (let i = event.resultIndex; i < event.results.length; i++) {
-        currentTranscript += event.results[i][0].transcript + ' ';
+        const result = event.results[i];
+
+        if (
+          result.isFinal &&
+          !processedFinalIndicesRef.current.has(i)
+        ) {
+          processedFinalIndicesRef.current.add(i);
+
+          const phrase = result[0]?.transcript?.trim();
+
+          if (phrase) {
+            finalizedText += phrase + ' ';
+          }
+        }
       }
-      if (currentTranscript.trim()) {
+
+      if (finalizedText.trim()) {
         onTranscriptChange((prev) => {
-          const base = prev.trim() ? prev.trim() + ' ' : '';
-          return base + currentTranscript.trim();
+          const existing = prev.trim();
+          return existing
+            ? `${existing} ${finalizedText.trim()}`
+            : finalizedText.trim();
         });
       }
     };
+
 
     recognition.onerror = (event) => {
       if (event.error === 'not-allowed' || event.error === 'permission-denied') {
@@ -70,7 +90,7 @@ export default function VoiceDictation({ transcript, onTranscriptChange, onExtra
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
-        } catch (_) {}
+        } catch (_) { }
       }
     };
   }, [selectedLanguage, onTranscriptChange]);
@@ -85,12 +105,13 @@ export default function VoiceDictation({ transcript, onTranscriptChange, onExtra
     if (isRecording) {
       try {
         recognitionRef.current?.stop();
-      } catch (_) {}
+      } catch (_) { }
       setIsRecording(false);
     } else {
       try {
         if (recognitionRef.current) {
           recognitionRef.current.lang = selectedLanguage;
+          processedFinalIndicesRef.current = new Set();
           recognitionRef.current.start();
           setIsRecording(true);
         }
@@ -129,11 +150,10 @@ export default function VoiceDictation({ transcript, onTranscriptChange, onExtra
           <button
             type="button"
             onClick={toggleRecording}
-            className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold shadow-sm transition ${
-              isRecording
-                ? 'bg-red-600 text-white animate-pulse hover:bg-red-700'
-                : 'bg-blue-600 text-white hover:bg-blue-700'
-            }`}
+            className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold shadow-sm transition ${isRecording
+              ? 'bg-red-600 text-white animate-pulse hover:bg-red-700'
+              : 'bg-blue-600 text-white hover:bg-blue-700'
+              }`}
           >
             <span className={`inline-block h-2.5 w-2.5 rounded-full ${isRecording ? 'bg-white' : 'bg-red-400'}`}></span>
             {isRecording ? 'Stop Recording' : 'Start Microphone'}

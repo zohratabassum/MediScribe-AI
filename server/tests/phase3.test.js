@@ -284,3 +284,153 @@ test('Phase 3: Verified doctor consultation lifecycle, voice extraction, prescri
     await stopServer(server, db);
   }
 });
+
+test('Phase 3 Regression: Extraction review placeholders, incomplete draft persistence, and approval guard', async () => {
+  const { server, db, baseUrl } = await startServer();
+  try {
+    const login = await apiFetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      body: { email: 'dr.ananya@demo.mediscribe.local', password: 'DemoPass@2026' }
+    });
+    assert.equal(login.status, 200);
+    const cookie = extractCookie(login.setCookie);
+
+    const hospitalId = '00000000-0000-4000-8000-000000000401';
+    const patientId = '00000000-0000-4000-8000-000000000602';
+
+    // Scenario A: Transcript contains medicine & strength but NO frequency, duration, or dosage
+    const extractA = await apiFetch(`${baseUrl}/api/prescriptions/extract`, {
+      method: 'POST',
+      body: {
+        transcript: 'Patient needs Paracetamol 650 mg.',
+        patient_id: patientId
+      },
+      cookie
+    });
+    assert.equal(extractA.status, 200);
+    const itemA = extractA.json.extractedItems.find((it) => it.medicine_name.includes('Paracetamol'));
+    assert.ok(itemA, 'Paracetamol must be extracted');
+    assert.equal(itemA.dosage, '', 'Missing dosage must be empty string, never inferred from form');
+    assert.equal(itemA.frequency, '', 'Missing frequency must be empty string, never a placeholder');
+    assert.equal(itemA.duration, '', 'Missing duration must be empty string, never a placeholder');
+    assert.equal(itemA.needsReview, true, 'Item with missing fields must have needsReview: true');
+    assert.ok(itemA.missingFields.includes('dosage'), 'missingFields must identify dosage');
+    assert.ok(itemA.missingFields.includes('frequency'), 'missingFields must identify frequency');
+    assert.ok(itemA.missingFields.includes('duration'), 'missingFields must identify duration');
+
+    // Scenario B: Transcript explicitly contains dosage, frequency, and duration
+    const extractB = await apiFetch(`${baseUrl}/api/prescriptions/extract`, {
+      method: 'POST',
+      body: {
+        transcript: 'Prescribing Paracetamol 650 mg 1 tablet twice daily for 5 days after food.',
+        patient_id: patientId
+      },
+      cookie
+    });
+    assert.equal(extractB.status, 200);
+    const itemB = extractB.json.extractedItems.find((it) => it.medicine_name.includes('Paracetamol'));
+    assert.ok(itemB);
+    assert.equal(itemB.dosage, '1 tablet');
+    assert.equal(itemB.frequency, 'Twice daily (1-0-1)');
+    assert.equal(itemB.duration, '5 days');
+    assert.equal(itemB.instructions, 'After food');
+    assert.equal(itemB.needsReview, false);
+
+    // Scenario C: Save an incomplete draft and retrieve it
+    const consultRes = await apiFetch(`${baseUrl}/api/consultations`, {
+      method: 'POST',
+      body: { hospital_id: hospitalId, patient_id: patientId, chief_complaint: 'Testing incomplete draft' },
+      cookie
+    });
+    assert.equal(consultRes.status, 201);
+    const consultationId = consultRes.json.consultation.id;
+
+    const draftRes = await apiFetch(`${baseUrl}/api/prescriptions`, {
+      method: 'POST',
+      body: {
+        consultation_id: consultationId,
+        hospital_id: hospitalId,
+        patient_id: patientId,
+        items: [
+          {
+            medicine_name: 'Paracetamol (Dolo 650)',
+            strength: '650 mg',
+            dosage: '',
+            frequency: '',
+            duration: '',
+            instructions: ''
+          }
+        ]
+      },
+      cookie
+    });
+    assert.equal(draftRes.status, 201);
+    const rxId = draftRes.json.prescription.id;
+
+    // Retrieve and verify missing fields persist as empty strings (never fabricated placeholders)
+    const getRx = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}`, { cookie });
+    assert.equal(getRx.status, 200);
+    const retrievedItem = getRx.json.items[0];
+    assert.equal(retrievedItem.frequency, '');
+    assert.equal(retrievedItem.duration, '');
+    assert.equal(retrievedItem.dosage, '');
+
+    // Scenario E: Attempt to approve an incomplete prescription (must be blocked 400)
+    const failApprove = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}/approve`, {
+      method: 'POST',
+      cookie
+    });
+    assert.equal(failApprove.status, 400, 'Cannot approve prescription with missing clinical fields');
+    assert.match(failApprove.json.error, /incomplete medicine details/i);
+
+    // Scenario D: Complete the missing fields manually and save again
+    const updateRx = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}`, {
+      method: 'PUT',
+      body: {
+        items: [
+          {
+            medicine_name: 'Paracetamol (Dolo 650)',
+            strength: '650 mg',
+            dosage: '1 tablet',
+            frequency: 'Twice daily (1-0-1)',
+            duration: '3 days',
+            instructions: 'After food'
+          }
+        ]
+      },
+      cookie
+    });
+    assert.equal(updateRx.status, 200);
+    assert.equal(updateRx.json.items[0].frequency, 'Twice daily (1-0-1)');
+
+    // Now approval must succeed
+    const succeedApprove = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}/approve`, {
+      method: 'POST',
+      cookie
+    });
+    assert.equal(succeedApprove.status, 200);
+    assert.equal(succeedApprove.json.prescription.status, 'approved');
+
+    // Scenario F: Resuming draft / updating approved prescription must fail with 409 Conflict
+    const editApproved = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}`, {
+      method: 'PUT',
+      body: { general_advice: 'New advice after approval' },
+      cookie
+    });
+    assert.equal(editApproved.status, 409, 'Editing approved prescription must fail with 409');
+
+    // Scenario G: Unauthorized doctor cannot access or edit another doctor's draft
+    // Dr. Kabir (if unverified or another doctor) or login as patient/another user
+    const patientLogin = await apiFetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      body: { email: 'aarav.patient@demo.mediscribe.local', password: 'DemoPass@2026' }
+    });
+    const patientCookie = extractCookie(patientLogin.setCookie);
+
+    const unauthorizedGet = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}`, { cookie: patientCookie });
+    // rx belongs to Lakshmi Devi, so Aarav must be blocked (403)
+    assert.equal(unauthorizedGet.status, 403, 'Patient cannot access another patient/doctor prescription');
+  } finally {
+    await stopServer(server, db);
+  }
+});
