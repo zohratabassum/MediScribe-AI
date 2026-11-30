@@ -1,0 +1,193 @@
+# MediScribe AI
+
+MediScribe AI is a voice-first clinical documentation and prescription-management hackathon prototype. It demonstrates a doctor workflow for recording a consultation, preparing and approving a prescription, and sharing permitted records with a patient. It is not a clinically validated product or a replacement for professional medical judgment.
+
+> **Prototype and data notice:** The built-in accounts and patient records are synthetic demo data. Do not enter real patient information. The project does not claim clinical validation, regulatory compliance, or production readiness.
+
+## Problem and prototype goal
+
+Clinical documentation and prescription preparation can be repetitive, and a patient’s records may be distributed across facilities. This prototype explores whether editable voice dictation, structured prescription drafts, a patient portal, and explicit cross-hospital consent can make those workflows easier to demonstrate.
+
+The application is a hackathon proof of concept. Its presence of a feature should not be interpreted as evidence that the feature is suitable for clinical use.
+
+## Implemented features
+
+- Role-based login for doctors, patients, and hospital administrators.
+- Doctor workspace with an active hospital selector, patient search, consultation history, and patient record history subject to hospital and consent checks.
+- Voice dictation in English (India), Hindi (India), and Kannada (India), using the browser’s Web Speech API. The transcript remains editable, and manual typing and sample dictations are available as fallbacks.
+- Catalog-based prescription suggestions with allergy-record warnings. Suggestions are assistive only; the doctor must review them and explicitly verify before approval.
+- Prescription drafts that can be saved, reopened from consultation history, edited, and completed. Approved prescriptions are locked and can be printed from the application.
+- Patient portal for viewing the patient’s own approved prescriptions, managing cross-hospital consent, and reviewing access activity.
+- Consent scopes for full history or prescriptions only, with optional doctor-specific grants, expiration, and revocation.
+- Synthetic reference medicines and demo records, initialized when demo mode is enabled.
+
+### Voice and API dependencies
+
+The application server does **not** call a paid AI service, external language model, or third-party clinical API, and it does not need external API keys to start in demo mode. Prescription suggestions use local, deterministic matching against the seeded medicine catalog; they are not generated or validated by a medical AI model.
+
+Voice recognition depends on browser support for the Web Speech API. A browser’s speech-recognition implementation may process audio through its own provider; this behavior is outside the application’s control. MediScribe AI does not store raw audio recordings. If speech recognition is unavailable or not permitted, users can type or edit the transcript manually.
+
+## Roles and workflows
+
+### Doctor
+
+1. Sign in with a seeded doctor account and choose an actively affiliated hospital.
+2. Search accessible patients and start a consultation. Cross-hospital patient access is subject to current consent and hospital context.
+3. Dictate or type the transcript, optionally request catalog-based prescription suggestions, and review/edit each medicine field.
+4. Save an unapproved prescription as a draft. Reopen a saved draft using **Resume Draft** in consultation history.
+5. Complete the required fields, explicitly confirm review, and approve. Approval locks the prescription and completes its linked consultation. The approved prescription can then be viewed or printed.
+
+Extraction does not fill in missing strengths, dosage, frequency, duration, or instructions. Ambiguous or absent details require clinician review. A database validation check is not a substitute for clinical judgment.
+
+### Patient
+
+- View only the signed-in patient’s approved prescription history and print a prescription.
+- Grant cross-hospital access to a facility, optionally limiting access to a specific affiliated doctor and choosing either **Full Medical History** or **Prescriptions Only**.
+- Choose a consent duration or grant indefinite consent, and revoke an active grant. Access checks honor the selected scope, expiration, and revocation.
+- Review recent consent and record-access activity in the portal.
+
+### Hospital administrator
+
+The seeded administrator can sign in and view the associated hospital profile. The current administrator screen is a **placeholder**: doctor verification queues, affiliation management, and audit-log inspection are not implemented as administrator UI workflows. Demo doctor verification is seeded for demonstration and does not validate real credentials.
+
+## Architecture and technology
+
+```text
+Browser
+  React + Vite UI
+  ├─ Browser Web Speech API (optional dictation)
+  └─ /api requests
+        │
+        ├─ Development: Vite proxy → Express on port 3000
+        └─ Docker/production: Express serves both API and built UI
+              └─ sql.js / SQLite database file
+```
+
+- **Frontend:** React 18, Vite 5, Tailwind CSS, and Lucide icons.
+- **Backend:** Node.js 26+, Express 4, Helmet, cookie-parser, JSON Web Tokens, and bcryptjs.
+- **Storage:** SQLite schema accessed through sql.js (WebAssembly). The application loads the database into memory and persists changes to the configured `.db` file.
+- **Authentication:** Signed JWT in an HttpOnly cookie; the server reloads the user record and role for authenticated requests.
+- **Deployment:** Multi-stage Docker build; Docker Compose maps port `3000` and mounts a persistent `mediscribe_data` volume at `/app/data`.
+
+## Run locally
+
+Install Node.js 26 or newer, then from the repository root:
+
+```bash
+npm run install:all
+```
+
+In separate terminals, start the backend and frontend:
+
+```bash
+npm run dev:server
+```
+
+```bash
+npm run dev:client
+```
+
+Open <http://localhost:5173>. Vite proxies `/api` requests to `http://localhost:3000`. In development, demo mode defaults to enabled and the server seeds synthetic data. By default, the database is stored at `data/mediscribe.db`.
+
+## Run with Docker Compose
+
+With Docker Engine/Desktop and the Compose plugin available:
+
+```bash
+docker compose up
+```
+
+Open <http://localhost:3000>. The image builds the client bundle and serves it from Express. Compose configures demo mode, a persistent database volume, and a container health check against `/api/health`.
+
+Check the health endpoint:
+
+```bash
+curl http://localhost:3000/api/health
+```
+
+To stop the service while retaining the named database volume:
+
+```bash
+docker compose down
+```
+
+## Demo accounts
+
+All seeded demo accounts use the password **`DemoPass@2026`**. These identities and their records are synthetic.
+
+| Role | Email | Demo status |
+|---|---|---|
+| Doctor | `dr.ananya@demo.mediscribe.local` | Verified for demo; affiliated with both seeded hospitals |
+| Doctor | `dr.kabir@demo.mediscribe.local` | Verification pending; clinical actions are blocked |
+| Patient | `aarav.patient@demo.mediscribe.local` | Synthetic patient with seeded prescription history |
+| Patient | `lakshmi.patient@demo.mediscribe.local` | Synthetic patient |
+| Hospital administrator | `admin.bengaluru@demo.mediscribe.local` | Bengaluru Care Clinic |
+| Hospital administrator | `admin.janata@demo.mediscribe.local` | Janata General Hospital |
+
+Demo doctor verification is a manually seeded demonstration state, not a medical council or identity check.
+
+## Environment variables
+
+The server reads configuration from its process environment. A `.env` file is not required, and the repository does not require an API key to start in demo mode.
+
+| Variable | Default / behavior |
+|---|---|
+| `NODE_ENV` | `development` when unset. |
+| `DEMO_MODE` | Defaults to `true` outside production and `false` in production. When enabled, synthetic demo data is seeded at startup. |
+| `PORT` | `3000`. |
+| `DB_PATH` | `data/mediscribe.db` relative to the project when unset; use `:memory:` for an in-memory database. |
+| `JWT_SECRET` | A random ephemeral secret is generated in development/demo mode if unset; sessions therefore do not survive a server restart. Required when `NODE_ENV=production` and `DEMO_MODE=false`. |
+| `COOKIE_SECURE` | Defaults to `false`. Set to `true` when serving over HTTPS. The provided Compose configuration uses `false` for its local demo. |
+
+For a real deployment, configure a strong secret, HTTPS and secure cookies, a protected database and backups, and appropriate operational controls. The demo Compose settings are not a production security profile.
+
+## API overview
+
+The browser uses the same Express server for the following API groups:
+
+- `/api/auth` — login, current session/profile, and logout.
+- `/api/consultations` — doctor patient search, consultations, local history, and consent-governed patient history.
+- `/api/prescriptions` — extraction suggestions, draft creation and editing, explicit approval, retrieval, and printing data.
+- `/api/patients` — patient prescription history, consent management, hospital/doctor metadata, and access activity.
+- `/api/health` and `/api/meta` — health and public application metadata.
+
+No separate hosted API or secret-key service is required by these routes.
+
+## Security and privacy notes
+
+- Authenticated routes use server-side role checks; doctor clinical actions require demo verification and active hospital affiliation.
+- Direct record retrieval checks the patient/record relationship and requested hospital context. Cross-hospital access checks current, unexpired, applicable consent; prescriptions-only access does not grant consultation-note access.
+- Patients can retrieve only their own approved prescriptions; prescription creation verifies that the patient matches the linked consultation.
+- The session token is stored in an HttpOnly, SameSite=Lax cookie. Cookie `Secure` is configurable; the local Compose demo disables it.
+- Helmet middleware is enabled. Content Security Policy is disabled in the current server setup.
+- Audit-log rows are protected by database triggers against update and delete. This is application-level append-only behavior, not cryptographic or tamper-proof audit storage.
+- Raw microphone audio is not stored by the application, but browser speech recognition may involve the browser’s provider as described above.
+
+These are prototype safeguards, not a security certification or guarantee. The seeded demo password is public, demo mode uses an ephemeral JWT secret when no secret is supplied, the SQLite file is not encrypted at rest by the application, and operational controls for real patient data are out of scope.
+
+## Tests and verification
+
+Run the backend test suite from the repository root:
+
+```bash
+npm test
+```
+
+The latest verified run in this workspace passed **39/39 backend tests**. Coverage includes authentication/configuration, database and audit behavior, consultation and prescription workflows, patient isolation, consent expiration and revocation, direct record authorization, prescriptions-only scope, patient/consultation identity matching, and synthetic multilingual extraction cases.
+
+Docker verification status:
+
+- `docker compose config --quiet` — **passed** (Compose configuration parsed).
+- GitHub Actions **Docker Smoke Test** — **passed** for commit `37ace65` in **54 seconds**.
+- Local Docker testing — **unavailable** because the Docker Desktop daemon was not running (`dockerDesktopLinuxEngine` named pipe not found). A local container startup and `/api/health` check could not be performed.
+
+The frontend production build was also verified with `npm run build:client`.
+
+## Known limitations
+
+- This is a hackathon prototype, not a clinically validated product, medical device, or regulatory-compliant system. It must not be used to diagnose, prescribe, or manage real patient care.
+- Use synthetic data only. Do not enter protected or identifiable health information.
+- Prescription extraction is deterministic, catalog-limited, and may miss or misinterpret speech. Every suggestion requires clinician review; ambiguous and missing fields are left for review.
+- Speech recognition behavior and audio processing depend on the user’s browser/provider. Manual transcript entry is available as a fallback.
+- Hospital administrator management screens are placeholders; real verification, affiliation administration, and audit review workflows are not implemented.
+- No EHR interoperability, appointment scheduling, encryption-at-rest feature, production identity verification, or deployment hardening is provided.
