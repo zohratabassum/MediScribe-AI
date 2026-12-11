@@ -130,6 +130,48 @@ CREATE TABLE IF NOT EXISTS medicines (
   updated_at TEXT NOT NULL
 );
 
+-- Source-backed terminology is kept separate from the legacy clinical safety catalog.
+-- These rows contain names and identifiers only; they do not imply safety metadata.
+CREATE TABLE IF NOT EXISTS medicine_catalog_entries (
+  id TEXT PRIMARY KEY,
+  source_name TEXT NOT NULL,
+  source_record_id TEXT NOT NULL,
+  source_version TEXT NOT NULL,
+  preferred_name TEXT NOT NULL,
+  term_type TEXT NOT NULL,
+  language TEXT NOT NULL,
+  region TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(source_name, source_record_id)
+);
+
+CREATE TABLE IF NOT EXISTS medicine_catalog_terms (
+  entry_id TEXT NOT NULL REFERENCES medicine_catalog_entries(id) ON DELETE CASCADE,
+  term TEXT NOT NULL,
+  term_kind TEXT NOT NULL CHECK (term_kind IN ('generic', 'brand', 'alias', 'preferred')),
+  language TEXT NOT NULL,
+  source_term_type TEXT NOT NULL,
+  PRIMARY KEY(entry_id, term, term_kind, language)
+);
+
+CREATE TABLE IF NOT EXISTS medicine_catalog_identifiers (
+  entry_id TEXT NOT NULL REFERENCES medicine_catalog_entries(id) ON DELETE CASCADE,
+  identifier_system TEXT NOT NULL,
+  identifier_value TEXT NOT NULL,
+  relationship TEXT NOT NULL,
+  PRIMARY KEY(entry_id, identifier_system, identifier_value, relationship)
+);
+
+CREATE TABLE IF NOT EXISTS medicine_catalog_formulations (
+  entry_id TEXT NOT NULL REFERENCES medicine_catalog_entries(id) ON DELETE CASCADE,
+  source_record_id TEXT NOT NULL,
+  formulation_name TEXT NOT NULL,
+  dosage_form TEXT,
+  strength TEXT,
+  PRIMARY KEY(entry_id, source_record_id)
+);
+
 -- 9. Prescriptions (drafts and doctor-approved records; raw audio is never stored)
 CREATE TABLE IF NOT EXISTS prescriptions (
   id TEXT PRIMARY KEY,
@@ -218,3 +260,6 @@ CREATE INDEX IF NOT EXISTS idx_prescriptions_consultation ON prescriptions(consu
 CREATE INDEX IF NOT EXISTS idx_consents_patient_hospital ON patient_consents(patient_id, granted_to_hospital_id, status);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs(entity_type, entity_id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_hospital ON audit_logs(hospital_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_medicine_catalog_name ON medicine_catalog_entries(preferred_name);
+CREATE INDEX IF NOT EXISTS idx_medicine_catalog_region ON medicine_catalog_entries(region, language);
+CREATE INDEX IF NOT EXISTS idx_medicine_catalog_terms_term ON medicine_catalog_terms(term);

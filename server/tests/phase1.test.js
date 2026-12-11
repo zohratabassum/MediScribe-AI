@@ -25,7 +25,7 @@ test('env.js refuses startup in non-demo production without JWT_SECRET', () => {
 });
 
 // ─── Test 3: Schema, seed, source metadata, unclaimed patient, audit triggers ─
-test('schema creates all 12 tables, seeds correctly, and audit_logs is append-only', async () => {
+test('schema creates all 16 tables, seeds correctly, and audit_logs is append-only', async () => {
   const db = await openDatabase(':memory:');
 
   const tables = db
@@ -36,8 +36,11 @@ test('schema creates all 12 tables, seeds correctly, and audit_logs is append-on
   const expectedTables = [
     'users', 'admin_invitations', 'hospitals', 'doctor_profiles',
     'doctor_hospitals', 'patient_profiles', 'consultations', 'medicines',
+    'medicine_catalog_entries', 'medicine_catalog_terms',
+    'medicine_catalog_identifiers', 'medicine_catalog_formulations',
     'prescriptions', 'prescription_items', 'patient_consents', 'audit_logs'
   ];
+  assert.equal(tables.length, 16, 'schema should contain the 12 application tables and 4 terminology tables');
   for (const name of expectedTables) {
     assert.ok(tables.includes(name), `Missing table: ${name}`);
   }

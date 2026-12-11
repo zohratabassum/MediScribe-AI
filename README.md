@@ -19,7 +19,7 @@ The application is a hackathon proof of concept. Its presence of a feature shoul
 - Prescription drafts that can be saved, reopened from consultation history, edited, and completed. Approved prescriptions are locked and can be printed from the application.
 - Patient portal for viewing the patient’s own approved prescriptions, managing cross-hospital consent, and reviewing access activity.
 - Consent scopes for full history or prescriptions only, with optional doctor-specific grants, expiration, and revocation.
-- Synthetic reference medicines and demo records, initialized when demo mode is enabled.
+- Ten legacy reference medicines and synthetic demo records, initialized when demo mode is enabled. A separate source-backed RxNorm terminology catalog can be imported offline.
 
 ### Voice and API dependencies
 
@@ -68,6 +68,33 @@ Browser
 - **Storage:** SQLite schema accessed through sql.js (WebAssembly). The application loads the database into memory and persists changes to the configured `.db` file.
 - **Authentication:** Signed JWT in an HttpOnly cookie; the server reloads the user record and role for authenticated requests.
 - **Deployment:** Multi-stage Docker build; Docker Compose maps port `3000` and mounts a persistent `mediscribe_data` volume at `/app/data`.
+
+## Medicine terminology catalog
+
+The terminology catalog is stored separately from the legacy `medicines` table, whose safety metadata remains mandatory. Catalog imports contain names, aliases, source identifiers, ingredients, and available formulation details only; they do not supply or imply side effects, contraindications, warnings, or prescribing guidance. Existing medicine IDs and prescription references are unchanged.
+
+The bundled snapshot was derived from the [NLM RxNorm Current Prescribable Content release dated December 7, 2026](https://download.nlm.nih.gov/rxnorm/RxNorm_full_prescribe_12072026.zip). It contains **47,682 source concepts** and covers U.S. terminology, not Indian market authorization or availability. RxNorm CPC is public domain and provided without licensing restrictions; NLM requests product attribution and a clear notice when redistributed data may not reflect the latest release. **This snapshot does not necessarily reflect the latest or most accurate RxNorm data, and is not automatically refreshed.**
+
+To import the bundled snapshot into the configured database, stop any running server first, then run:
+
+```bash
+npm --prefix server run import:catalog
+```
+
+The importer is transactional and idempotent. It runs locally from the bundled JSONL file, does not download data, and can be run again to report skipped records. Catalog loading is explicit; normal application startup neither downloads nor bulk-imports terminology. For Docker volumes, run the importer in a one-off container while the application is stopped:
+
+```bash
+docker compose run --rm --no-deps --entrypoint node mediscribe server/scripts/importMedicineCatalog.js
+docker compose up -d
+```
+
+To prepare a later CPC release, download it from the official [RxNorm releases page](https://www.nlm.nih.gov/research/umls/rxnorm/docs/rxnormfiles.html), extract it locally, then from the `server` directory run `node scripts/prepareRxNormCpc.js <extracted-release-dir> <output.jsonl> <release-version> <direct-source-url>`. Import that JSONL file with `npm run import:catalog -- <jsonl-path>`. Do not run imports against a database file while the server is using it.
+
+NLM requests this attribution:
+
+> This product uses publicly available data courtesy of the U.S. National Library of Medicine (NLM), National Institutes of Health, Department of Health and Human Services; NLM is not responsible for the product and does not endorse or recommend this or any other product.
+
+The [National List of Essential Medicines (NLEM)](https://pharma-dept.gov.in/sites/default/files/NLEM.pdf) was reviewed as a potential Indian source. The official publication did not provide redistribution terms that could be verified for this use, so NLEM content is **not** bundled or imported. No India-specific brand list is included. The U.S.-focused RxNorm subset and the existing demo catalog must not be presented as a verified Indian-market catalog.
 
 ## Run locally
 
@@ -173,7 +200,7 @@ Run the backend test suite from the repository root:
 npm test
 ```
 
-The latest verified run in this workspace passed **39/39 backend tests**. Coverage includes authentication/configuration, database and audit behavior, consultation and prescription workflows, patient isolation, consent expiration and revocation, direct record authorization, prescriptions-only scope, patient/consultation identity matching, and synthetic multilingual extraction cases.
+The latest verified run in this workspace passed **52/52 backend tests**. Coverage includes authentication/configuration, database migration and catalog import behavior, clinical safety, consultation and prescription workflows, patient isolation, consent expiration and revocation, direct record authorization, and synthetic multilingual extraction cases.
 
 Docker verification status:
 
