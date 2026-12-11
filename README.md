@@ -73,6 +73,8 @@ Browser
 
 The terminology catalog is stored separately from the legacy `medicines` table, whose safety metadata remains mandatory. Catalog imports contain names, aliases, source identifiers, ingredients, and available formulation details only; they do not supply or imply side effects, contraindications, warnings, or prescribing guidance. Existing medicine IDs and prescription references are unchanged.
 
+The standalone [`medicineMatcher.js`](./server/services/medicineMatcher.js) service indexes legacy and terminology names for exact, normalized, bounded fuzzy, and phonetic candidate matching. It preserves transcript offsets and source identifiers, but is not yet connected to the prescription extraction endpoint. Similarity scores are not clinical probabilities; fuzzy, phonetic, and ambiguous results require clinician confirmation. The matcher never substitutes a medicine or infers dosing instructions. The bundled snapshot contains no verified Hindi or Kannada transliteration aliases, and the matcher does not invent them.
+
 The bundled snapshot was derived from the [NLM RxNorm Current Prescribable Content release dated December 7, 2026](https://download.nlm.nih.gov/rxnorm/RxNorm_full_prescribe_12072026.zip). It contains **47,682 source concepts** and covers U.S. terminology, not Indian market authorization or availability. RxNorm CPC is public domain and provided without licensing restrictions; NLM requests product attribution and a clear notice when redistributed data may not reflect the latest release. **This snapshot does not necessarily reflect the latest or most accurate RxNorm data, and is not automatically refreshed.**
 
 To import the bundled snapshot into the configured database, stop any running server first, then run:
