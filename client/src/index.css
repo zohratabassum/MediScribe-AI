@@ -6,4 +6,13 @@
   .no-print {
     display: none !important;
   }
+
+  .print-draft-watermark {
+    position: fixed !important;
+    inset: 0 !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    z-index: 50 !important;
+  }
 }

@@ -240,7 +240,7 @@ router.patch('/:id/transcript', requireAuth, requireVerifiedDoctor, (req, res) =
   const { db } = req.app.locals;
 
   const consultation = db.prepare(
-    'SELECT id, doctor_id, status FROM consultations WHERE id = ?'
+    'SELECT id, doctor_id, hospital_id, status FROM consultations WHERE id = ?'
   ).get(req.params.id);
 
   if (!consultation) {
@@ -249,6 +249,17 @@ router.patch('/:id/transcript', requireAuth, requireVerifiedDoctor, (req, res) =
 
   if (consultation.doctor_id !== req.doctorProfile.id) {
     return res.status(403).json({ error: 'Only the consulting doctor can update this consultation' });
+  }
+
+  if (!checkDoctorHospitalAffiliation(db, req.doctorProfile.id, consultation.hospital_id)) {
+    return res.status(403).json({ error: 'Doctor has no active affiliation at this hospital' });
+  }
+
+  if (consultation.status === 'completed') {
+    return res.status(409).json({ error: 'Completed consultations are locked and transcript cannot be modified' });
+  }
+  if (consultation.status !== 'in_progress') {
+    return res.status(409).json({ error: `Consultations with status '${consultation.status}' cannot be modified` });
   }
 
   const now = new Date().toISOString();

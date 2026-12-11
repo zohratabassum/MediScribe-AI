@@ -6,8 +6,10 @@ import {
   checkDoctorHospitalAffiliation,
   findActivePatientConsent
 } from '../middleware/auth.js';
+import { evaluateAllergyConflicts, INCOMPLETE_CATALOG_SAFETY_NOTICE } from '../services/allergyCheck.js';
 
 const router = Router();
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 
 function uniqueMatches(text, regex, format = (match) => match[0]) {
   return [...new Set([...text.matchAll(regex)].map(format))];
@@ -135,10 +137,9 @@ router.post('/extract', requireAuth, requireVerifiedDoctor, (req, res) => {
     return res.status(403).json({ error: 'Doctor is not actively affiliated with this hospital' });
   }
 
-  // Load patient allergy records for conservative safety check
-  let patientAllergies = [];
+  // Load and authorize patient record when patient_id is provided
   if (patient_id) {
-    const patient = db.prepare('SELECT id, primary_hospital_id, allergies_json FROM patient_profiles WHERE id = ?').get(patient_id);
+    const patient = db.prepare('SELECT id, primary_hospital_id FROM patient_profiles WHERE id = ?').get(patient_id);
     if (!patient) return res.status(404).json({ error: 'Patient not found' });
     const hasLocalEncounter = db.prepare(
       'SELECT id FROM consultations WHERE patient_id = ? AND hospital_id = ? LIMIT 1'
@@ -146,12 +147,6 @@ router.post('/extract', requireAuth, requireVerifiedDoctor, (req, res) => {
     const activeConsent = findActivePatientConsent(db, patient_id, hospital_id, req.doctorProfile.id);
     if (patient.primary_hospital_id !== hospital_id && !hasLocalEncounter && !activeConsent) {
       return res.status(403).json({ error: 'Patient is not accessible at this hospital' });
-    }
-    if (patient?.allergies_json) {
-      try {
-        const parsed = JSON.parse(patient.allergies_json);
-        patientAllergies = Array.isArray(parsed) ? parsed.filter((allergy) => typeof allergy === 'string') : [];
-      } catch {}
     }
   }
 
@@ -163,7 +158,6 @@ router.post('/extract', requireAuth, requireVerifiedDoctor, (req, res) => {
 
   const mentions = findMedicineMentions(transcript, allMeds);
   const matchedMedicines = [];
-  const allergyWarnings = [];
 
   for (let index = 0; index < mentions.length; index += 1) {
     const { medicine: med, brands, start } = mentions[index];
@@ -191,29 +185,16 @@ router.post('/extract', requireAuth, requireVerifiedDoctor, (req, res) => {
       needsReview: missingFields.length > 0,
       missingFields
     });
-
-    for (const allergy of patientAllergies) {
-      const allergyLower = allergy.toLowerCase();
-      if (
-        med.active_ingredients.toLowerCase().includes(allergyLower) ||
-        med.generic_name.toLowerCase().includes(allergyLower) ||
-        (allergyLower.includes('penicillin') && med.active_ingredients.toLowerCase().includes('penicillin')) ||
-        (allergyLower.includes('sulfa') && med.active_ingredients.toLowerCase().includes('sulfa'))
-      ) {
-        allergyWarnings.push({
-          medicine_name: med.generic_name,
-          allergy_term: allergy,
-          warning: `Allergy Record Match: Patient is recorded as allergic to ${allergy}. Review ${med.generic_name} carefully before prescribing.`
-        });
-      }
-    }
   }
+
+  const { allergyWarnings, safetyNotice } = evaluateAllergyConflicts(db, patient_id, matchedMedicines);
 
   return res.json({
     extractedItems: matchedMedicines,
     allergyWarnings,
+    safetyNotice,
     requiresManualReview: true,
-    disclaimer: 'Extracted suggestions are assistive only. The consulting doctor must verify all medicine names, doses, and directions.'
+    disclaimer: `Extracted suggestions are assistive only. The consulting doctor must verify all medicine names, doses, and directions. ${INCOMPLETE_CATALOG_SAFETY_NOTICE}`
   });
 });
 
@@ -253,7 +234,7 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
 
   // 2. Verify consultation exists and belongs to this doctor & hospital
   const consultation = db.prepare(
-    'SELECT id, doctor_id, hospital_id, patient_id FROM consultations WHERE id = ?'
+    'SELECT id, doctor_id, hospital_id, patient_id, status FROM consultations WHERE id = ?'
   ).get(consultation_id);
 
   if (!consultation) {
@@ -264,6 +245,9 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
   }
   if (consultation.patient_id !== patient_id) {
     return res.status(400).json({ error: 'patient_id must match the linked consultation' });
+  }
+  if (consultation.status !== 'in_progress') {
+    return res.status(409).json({ error: `Cannot create prescription draft for a consultation with status '${consultation.status}'` });
   }
 
   const prescriptionId = crypto.randomUUID();
@@ -327,17 +311,19 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
 
   const prescription = db.prepare('SELECT * FROM prescriptions WHERE id = ?').get(prescriptionId);
   const prescriptionItems = db.prepare('SELECT * FROM prescription_items WHERE prescription_id = ? ORDER BY sort_order ASC').all(prescriptionId);
+  const { allergyWarnings, safetyNotice } = evaluateAllergyConflicts(db, patient_id, prescriptionItems);
 
-  return res.status(201).json({ prescription, items: prescriptionItems });
+  return res.status(201).json({ prescription, items: prescriptionItems, allergyWarnings, safetyNotice });
 });
 
 /**
  * PUT /api/prescriptions/:id
  * Updates an editable draft prescription and its medicine items.
- * Rejects modifications if already approved (locking clinical records).
+ * Rejects modifications if already approved or void, or if hospital affiliation is inactive.
+ * Preserves existing fields/items when omitted in partial updates.
  */
 router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
-  const { general_advice, follow_up_date, transcript_text, items = [] } = req.body ?? {};
+  const body = req.body ?? {};
   const { db } = req.app.locals;
 
   const existing = db.prepare('SELECT * FROM prescriptions WHERE id = ?').get(req.params.id);
@@ -349,10 +335,34 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
     return res.status(403).json({ error: 'Only the prescribing doctor can update this draft' });
   }
 
-  // Prevent modifying finalized/approved prescriptions
-  if (existing.status === 'approved') {
-    return res.status(409).json({ error: 'Approved prescriptions are locked and cannot be edited' });
+  const affiliation = checkDoctorHospitalAffiliation(db, req.doctorProfile.id, existing.hospital_id);
+  if (!affiliation) {
+    return res.status(403).json({ error: 'Doctor has no active affiliation at this hospital' });
   }
+
+  // Permit modifications only when status is 'draft'
+  if (existing.status !== 'draft') {
+    return res.status(409).json({
+      error: existing.status === 'approved'
+        ? 'Approved prescriptions are locked and cannot be edited'
+        : `Prescriptions with status '${existing.status}' are locked and cannot be edited`
+    });
+  }
+
+  const hasItems = hasOwn(body, 'items');
+  if (hasItems && !Array.isArray(body.items)) {
+    return res.status(400).json({ error: 'items must be an array when provided' });
+  }
+
+  const nextGeneralAdvice = hasOwn(body, 'general_advice')
+    ? (body.general_advice ?? '')
+    : existing.general_advice;
+  const nextFollowUpDate = hasOwn(body, 'follow_up_date')
+    ? (body.follow_up_date || null)
+    : existing.follow_up_date;
+  const nextTranscriptText = hasOwn(body, 'transcript_text')
+    ? (body.transcript_text ?? '')
+    : existing.transcript_text;
 
   const now = new Date().toISOString();
 
@@ -361,36 +371,37 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
       `UPDATE prescriptions
        SET general_advice = ?,
            follow_up_date = ?,
-           transcript_text = COALESCE(?, transcript_text),
+           transcript_text = ?,
            last_autosaved_at = ?,
            updated_at = ?
        WHERE id = ?`
-    ).run(general_advice ?? existing.general_advice, follow_up_date, transcript_text, now, now, req.params.id);
+    ).run(nextGeneralAdvice, nextFollowUpDate, nextTranscriptText, now, now, req.params.id);
 
-    // Replace items
-    db.prepare('DELETE FROM prescription_items WHERE prescription_id = ?').run(req.params.id);
+    if (hasItems) {
+      db.prepare('DELETE FROM prescription_items WHERE prescription_id = ?').run(req.params.id);
 
-    const insertItem = db.prepare(
-      `INSERT INTO prescription_items (
-        id, prescription_id, medicine_id, medicine_name, strength, dosage, frequency, duration, instructions, sort_order
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
+      const insertItem = db.prepare(
+        `INSERT INTO prescription_items (
+          id, prescription_id, medicine_id, medicine_name, strength, dosage, frequency, duration, instructions, sort_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
 
-    let sortOrder = 1;
-    for (const item of items) {
-      if (item.medicine_name?.trim()) {
-        insertItem.run(
-          crypto.randomUUID(),
-          req.params.id,
-          item.medicine_id || null,
-          item.medicine_name.trim(),
-          item.strength || '',
-          item.dosage || '',
-          item.frequency || '',
-          item.duration || '',
-          item.instructions || '',
-          sortOrder++
-        );
+      let sortOrder = 1;
+      for (const item of body.items) {
+        if (item?.medicine_name?.trim()) {
+          insertItem.run(
+            crypto.randomUUID(),
+            req.params.id,
+            item.medicine_id || null,
+            item.medicine_name.trim(),
+            item.strength || '',
+            item.dosage || '',
+            item.frequency || '',
+            item.duration || '',
+            item.instructions || '',
+            sortOrder++
+          );
+        }
       }
     }
 
@@ -402,13 +413,14 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
 
   const updated = db.prepare('SELECT * FROM prescriptions WHERE id = ?').get(req.params.id);
   const updatedItems = db.prepare('SELECT * FROM prescription_items WHERE prescription_id = ? ORDER BY sort_order ASC').all(req.params.id);
+  const { allergyWarnings, safetyNotice } = evaluateAllergyConflicts(db, existing.patient_id, updatedItems);
 
-  return res.json({ prescription: updated, items: updatedItems });
+  return res.json({ prescription: updated, items: updatedItems, allergyWarnings, safetyNotice });
 });
 
 /**
  * POST /api/prescriptions/:id/approve
- * Mandatory doctor sign-off: Validates items, locks the prescription,
+ * Mandatory doctor sign-off: Validates items, revalidates allergies, locks the prescription,
  * marks consultation completed, and records append-only audit trail.
  */
 router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
@@ -428,6 +440,9 @@ router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
 
   if (rx.status === 'approved') {
     return res.status(400).json({ error: 'Prescription is already approved' });
+  }
+  if (rx.status !== 'draft') {
+    return res.status(409).json({ error: `Cannot approve prescription with status '${rx.status}'` });
   }
 
   // Ensure doctor is still actively affiliated at the hospital
@@ -470,6 +485,17 @@ router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
     });
   }
 
+  // Revalidate entered medicine items against patient's recorded allergies
+  const { allergyWarnings, safetyNotice } = evaluateAllergyConflicts(db, rx.patient_id, items);
+  if (allergyWarnings.length > 0 && req.body?.allergy_warnings_acknowledged !== true) {
+    return res.status(409).json({
+      error: 'Potential allergy conflicts detected. Explicit clinician acknowledgment is required before approval.',
+      requiresAllergyAcknowledgment: true,
+      allergyWarnings,
+      safetyNotice
+    });
+  }
+
   const now = new Date().toISOString();
 
   db.transaction(() => {
@@ -492,7 +518,7 @@ router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
        WHERE id = ?`
     ).run(now, now, rx.consultation_id);
 
-    // 3. Append-only audit log
+    // 3. Append-only audit log (no PHI)
     db.prepare(
       `INSERT INTO audit_logs (id, actor_user_id, actor_role, action, entity_type, entity_id, hospital_id, metadata_json, created_at)
        VALUES (?, ?, 'doctor', 'PRESCRIPTION_APPROVED', 'prescription', ?, ?, ?, ?)`
@@ -501,7 +527,12 @@ router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
       req.user.id,
       rx.id,
       rx.hospital_id,
-      JSON.stringify({ itemCount: items.length, prescriptionNumber: rx.prescription_number }),
+      JSON.stringify({
+        itemCount: items.length,
+        prescriptionNumber: rx.prescription_number,
+        allergyConflictCount: allergyWarnings.length,
+        allergyAcknowledged: allergyWarnings.length > 0
+      }),
       now
     );
   })();
@@ -525,6 +556,8 @@ router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
     hospital,
     patient,
     doctor,
+    allergyWarnings,
+    safetyNotice,
     message: 'Prescription digitally approved and locked'
   });
 });
@@ -598,7 +631,19 @@ router.get('/:id', requireAuth, (req, res) => {
     delete prescription.transcript_text;
     delete prescription.general_advice;
   }
-  return res.json({ prescription, items, hospital, patient, doctor });
+  const allergyEval = remoteConsent?.scope === 'prescriptions_only'
+    ? { allergyWarnings: [], safetyNotice: INCOMPLETE_CATALOG_SAFETY_NOTICE }
+    : evaluateAllergyConflicts(db, rx.patient_id, items);
+
+  return res.json({
+    prescription,
+    items,
+    hospital,
+    patient,
+    doctor,
+    allergyWarnings: allergyEval.allergyWarnings,
+    safetyNotice: allergyEval.safetyNotice
+  });
 });
 
 /**

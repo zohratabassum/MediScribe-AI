@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import VoiceDictation from '../components/VoiceDictation.jsx';
 import PrescriptionPrintModal from '../components/PrescriptionPrintModal.jsx';
 
@@ -33,6 +33,11 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
   const [transcript, setTranscript] = useState('');
   const [extracting, setExtracting] = useState(false);
   const [allergyWarnings, setAllergyWarnings] = useState([]);
+  const [safetyNotice, setSafetyNotice] = useState('');
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+
+  // Guard against stale async responses across hospital/patient switches
+  const workspaceSessionRef = useRef(0);
 
   // Prescription items & advice
   const [prescriptionDraft, setPrescriptionDraft] = useState(null);
@@ -56,9 +61,34 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
   const [patientHistoryError, setPatientHistoryError] = useState('');
   const [showHistorySection, setShowHistorySection] = useState(true);
 
+  function resetConsultationWorkspace() {
+    workspaceSessionRef.current += 1;
+    setActiveConsultation(null);
+    setSelectedPatient(null);
+    setPrescriptionDraft(null);
+    setChiefComplaint('');
+    setDiagnosis('');
+    setTranscript('');
+    setMedicineItems([]);
+    setGeneralAdvice('');
+    setFollowUpDate('');
+    setAllergyWarnings([]);
+    setSafetyNotice('');
+    setActionMessage({ text: '', type: '' });
+    setPatientHistory(null);
+    setPatientHistoryError('');
+    setLoadingPatientHistory(false);
+    setPrintModalData(null);
+    setHasUnsavedChanges(false);
+  }
+
   // Load patients when hospital changes
   useEffect(() => {
-    if (!selectedHospitalId || !isVerified) return;
+    if (!selectedHospitalId || !isVerified) {
+      setPatients([]);
+      setHistory([]);
+      return;
+    }
     loadAccessiblePatients();
     loadConsultationHistory();
   }, [selectedHospitalId, isVerified]);
@@ -99,15 +129,17 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       alert('Your doctor account is pending manual demonstration verification by a hospital administrator.');
       return;
     }
-    setActionMessage({ text: '', type: '' });
+    if (activeConsultation && hasUnsavedChanges) {
+      const discard = window.confirm(
+        'You have unsaved changes in the current consultation. Start a new consultation and discard unsaved edits?'
+      );
+      if (!discard) return;
+    }
+
+    resetConsultationWorkspace();
+    const requestSession = workspaceSessionRef.current;
+    const hospitalIdAtStart = selectedHospitalId;
     setSelectedPatient(patient);
-    setChiefComplaint('');
-    setDiagnosis('');
-    setTranscript('');
-    setMedicineItems([]);
-    setGeneralAdvice('Adequate rest, hydration, and diet as advised.');
-    setFollowUpDate('');
-    setAllergyWarnings([]);
 
     try {
       const res = await fetch('/api/consultations', {
@@ -115,14 +147,17 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({
-          hospital_id: selectedHospitalId,
+          hospital_id: hospitalIdAtStart,
           patient_id: patient.id,
           chief_complaint: 'Outpatient Consultation'
         })
       });
 
+      if (workspaceSessionRef.current !== requestSession) return;
+
       if (!res.ok) {
         const err = await res.json();
+        resetConsultationWorkspace();
         alert(err.error || 'Could not start consultation');
         return;
       }
@@ -130,16 +165,20 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       const data = await res.json();
       setActiveConsultation(data.consultation);
       setPrescriptionDraft(null);
+      setHasUnsavedChanges(false);
 
       // Load patient medical history (handles cross-hospital consent check)
-      loadPatientMedicalHistory(patient.id, selectedHospitalId);
+      loadPatientMedicalHistory(patient.id, hospitalIdAtStart, requestSession);
     } catch (err) {
-      alert('Network error starting consultation');
+      if (workspaceSessionRef.current === requestSession) {
+        resetConsultationWorkspace();
+        alert('Network error starting consultation');
+      }
     }
   }
 
   // Load longitudinal patient history & cross-hospital records
-  async function loadPatientMedicalHistory(patientId, hospitalId) {
+  async function loadPatientMedicalHistory(patientId, hospitalId, requestSession = workspaceSessionRef.current) {
     setLoadingPatientHistory(true);
     setPatientHistoryError('');
     setPatientHistory(null);
@@ -148,22 +187,34 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
         `/api/consultations/patient-history/${patientId}?hospitalId=${hospitalId}`,
         { credentials: 'include' }
       );
+      if (workspaceSessionRef.current !== requestSession) return;
       if (res.ok) {
         const data = await res.json();
         setPatientHistory(data);
       } else {
         const err = await res.json();
+        setPatientHistory(null);
         setPatientHistoryError(err.error || 'Unable to retrieve medical history');
       }
     } catch (_) {
+      if (workspaceSessionRef.current !== requestSession) return;
+      setPatientHistory(null);
       setPatientHistoryError('Network error retrieving patient history');
     }
-    setLoadingPatientHistory(false);
+    if (workspaceSessionRef.current === requestSession) {
+      setLoadingPatientHistory(false);
+    }
   }
+
+  const handleTranscriptChange = useCallback((nextValueOrUpdater) => {
+    setTranscript(nextValueOrUpdater);
+    setHasUnsavedChanges(true);
+  }, []);
 
   // Extract from transcript
   async function handleExtractFromTranscript() {
-    if (!transcript.trim()) return;
+    if (!transcript.trim() || !activeConsultation || !selectedPatient) return;
+    const requestSession = workspaceSessionRef.current;
     setExtracting(true);
     setAllergyWarnings([]);
     try {
@@ -173,21 +224,33 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
         credentials: 'include',
         body: JSON.stringify({
           transcript,
-          patient_id: selectedPatient?.id,
-          hospital_id: selectedHospitalId
+          patient_id: selectedPatient.id,
+          hospital_id: activeConsultation.hospital_id || selectedHospitalId
         })
       });
+      if (workspaceSessionRef.current !== requestSession) return;
       if (res.ok) {
         const data = await res.json();
         setMedicineItems(data.extractedItems || []);
         setAllergyWarnings(data.allergyWarnings || []);
+        setSafetyNotice(data.safetyNotice || '');
+        setHasUnsavedChanges(true);
         setActionMessage({
           text: `Extracted ${data.extractedItems?.length || 0} medicine suggestions. Review every field carefully.`,
           type: 'info'
         });
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setActionMessage({ text: err.error || 'Could not analyze transcript', type: 'error' });
       }
-    } catch (_) {}
-    setExtracting(false);
+    } catch (_) {
+      if (workspaceSessionRef.current === requestSession) {
+        setActionMessage({ text: 'Network error analyzing transcript', type: 'error' });
+      }
+    }
+    if (workspaceSessionRef.current === requestSession) {
+      setExtracting(false);
+    }
   }
 
   // Add empty medicine row
@@ -203,6 +266,7 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
         instructions: ''
       }
     ]);
+    setHasUnsavedChanges(true);
   }
 
   function handleUpdateMedicineItem(index, field, value) {
@@ -214,15 +278,19 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       updated[index].needsReview = updated[index].missingFields.length > 0;
     }
     setMedicineItems(updated);
+    setHasUnsavedChanges(true);
   }
 
   function handleRemoveMedicineItem(index) {
     setMedicineItems(medicineItems.filter((_, i) => i !== index));
+    setHasUnsavedChanges(true);
   }
 
   // Save Prescription Draft
   async function handleSaveDraft() {
-    if (!activeConsultation) return;
+    if (!activeConsultation || !selectedPatient) return;
+    const requestSession = workspaceSessionRef.current;
+    const hospitalIdForSave = activeConsultation.hospital_id || selectedHospitalId;
     setSavingDraft(true);
     setActionMessage({ text: '', type: '' });
 
@@ -249,7 +317,7 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
           credentials: 'include',
           body: JSON.stringify({
             consultation_id: activeConsultation.id,
-            hospital_id: selectedHospitalId,
+            hospital_id: hospitalIdForSave,
             patient_id: selectedPatient.id,
             transcript_text: transcript,
             general_advice: generalAdvice,
@@ -259,19 +327,27 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
         });
       }
 
+      if (workspaceSessionRef.current !== requestSession) return;
       const data = await res.json();
       if (!res.ok) {
         setActionMessage({ text: data.error || 'Failed to save draft', type: 'error' });
       } else {
         setPrescriptionDraft(data.prescription);
         setMedicineItems(data.items || []);
+        setAllergyWarnings(data.allergyWarnings || []);
+        setSafetyNotice(data.safetyNotice || '');
+        setHasUnsavedChanges(false);
         setActionMessage({ text: `Draft saved successfully (${data.prescription.prescription_number})`, type: 'success' });
         loadConsultationHistory();
       }
     } catch (err) {
-      setActionMessage({ text: 'Error saving prescription draft', type: 'error' });
+      if (workspaceSessionRef.current === requestSession) {
+        setActionMessage({ text: 'Error saving prescription draft', type: 'error' });
+      }
     }
-    setSavingDraft(false);
+    if (workspaceSessionRef.current === requestSession) {
+      setSavingDraft(false);
+    }
   }
 
   // Approve & Digitally Sign
@@ -284,35 +360,87 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       alert('Cannot approve an empty prescription. Add at least one medicine item.');
       return;
     }
+    if (hasUnsavedChanges) {
+      const proceedWithSaved = window.confirm(
+        'You have unsaved draft edits in the editor. Please save the draft before approving, or press Cancel to return.'
+      );
+      if (!proceedWithSaved) return;
+    }
 
-    const confirmed = window.confirm(
-      'Have you personally reviewed and verified every medicine, strength, dosage, frequency, duration, and instruction? Confirm to digitally approve and lock this prescription.'
-    );
-    if (!confirmed) return;
+    let allergyAcknowledged = false;
+    if (allergyWarnings.length > 0) {
+      const conflictSummary = allergyWarnings.map((w) => `• ${w.warning}`).join('\n');
+      const ackAllergy = window.confirm(
+        `POTENTIAL ALLERGY CONFLICTS DETECTED:\n\n${conflictSummary}\n\nNote: Reference catalog allergy checks do not guarantee medication safety.\n\nConfirm that you have reviewed these conflicts and still wish to approve this prescription?`
+      );
+      if (!ackAllergy) return;
+      allergyAcknowledged = true;
+    } else {
+      const confirmed = window.confirm(
+        'Have you personally reviewed and verified every medicine, strength, dosage, frequency, duration, and instruction? Confirm to digitally approve and lock this prescription.'
+      );
+      if (!confirmed) return;
+    }
 
+    const requestSession = workspaceSessionRef.current;
     setApproving(true);
     try {
-      const res = await fetch(`/api/prescriptions/${prescriptionDraft.id}/approve`, {
+      let res = await fetch(`/api/prescriptions/${prescriptionDraft.id}/approve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ doctor_verified: true })
+        body: JSON.stringify({
+          doctor_verified: true,
+          allergy_warnings_acknowledged: allergyAcknowledged
+        })
       });
-      const data = await res.json();
+      if (workspaceSessionRef.current !== requestSession) return;
+      let data = await res.json();
+
+      if (res.status === 409 && data.requiresAllergyAcknowledgment) {
+        const serverWarnings = data.allergyWarnings || [];
+        setAllergyWarnings(serverWarnings);
+        setSafetyNotice(data.safetyNotice || '');
+        const ackServerConflicts = window.confirm(
+          `POTENTIAL ALLERGY CONFLICTS DETECTED:\n\n${serverWarnings.map((w) => `• ${w.warning}`).join('\n')}\n\n${data.safetyNotice || ''}\n\nConfirm explicit clinician acknowledgment to approve anyway?`
+        );
+        if (!ackServerConflicts) {
+          setApproving(false);
+          return;
+        }
+        res = await fetch(`/api/prescriptions/${prescriptionDraft.id}/approve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({
+            doctor_verified: true,
+            allergy_warnings_acknowledged: true
+          })
+        });
+        if (workspaceSessionRef.current !== requestSession) return;
+        data = await res.json();
+      }
 
       if (!res.ok) {
         alert(data.error || 'Could not approve prescription');
       } else {
         setPrescriptionDraft(data.prescription);
+        setAllergyWarnings(data.allergyWarnings || []);
+        setSafetyNotice(data.safetyNotice || '');
+        setHasUnsavedChanges(false);
         setActionMessage({ text: 'Prescription approved and locked. Opening print preview...', type: 'success' });
         // Open print view
         setPrintModalData(data);
         loadConsultationHistory();
       }
     } catch (err) {
-      alert('Network error approving prescription');
+      if (workspaceSessionRef.current === requestSession) {
+        alert('Network error approving prescription');
+      }
     }
-    setApproving(false);
+    if (workspaceSessionRef.current === requestSession) {
+      setApproving(false);
+    }
   }
 
   // View / Print specific prescription from history
@@ -334,12 +462,22 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       alert('Your doctor account is pending manual demonstration verification by a hospital administrator.');
       return;
     }
-    setActionMessage({ text: '', type: '' });
+    if (activeConsultation && hasUnsavedChanges) {
+      const discard = window.confirm(
+        'You have unsaved changes in the current consultation. Reopen this draft and discard unsaved edits?'
+      );
+      if (!discard) return;
+    }
+
+    resetConsultationWorkspace();
+    const requestSession = workspaceSessionRef.current;
+
     try {
       // 1. Fetch prescription details (including items, patient, hospital)
       const res = await fetch(`/api/prescriptions/${prescriptionId}?hospitalId=${encodeURIComponent(selectedHospitalId)}`, {
         credentials: 'include'
       });
+      if (workspaceSessionRef.current !== requestSession) return;
       if (!res.ok) {
         const err = await res.json();
         alert(err.error || 'Could not load prescription draft');
@@ -360,11 +498,14 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
           `/api/consultations/${consultationId || rx.consultation_id}?hospitalId=${encodeURIComponent(selectedHospitalId)}`,
           { credentials: 'include' }
         );
+        if (workspaceSessionRef.current !== requestSession) return;
         if (consultRes.ok) {
           const cData = await consultRes.json();
           consult = cData.consultation;
         }
       } catch (_) {}
+
+      if (workspaceSessionRef.current !== requestSession) return;
 
       // Fallback consultation object if fetch failed
       if (!consult) {
@@ -385,10 +526,12 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       setTranscript(rx.transcript_text || '');
       setGeneralAdvice(rx.general_advice || '');
       setFollowUpDate(rx.follow_up_date || '');
-      setAllergyWarnings([]);
+      setAllergyWarnings(data.allergyWarnings || []);
+      setSafetyNotice(data.safetyNotice || '');
+      setHasUnsavedChanges(false);
 
       // Load patient medical history
-      loadPatientMedicalHistory(data.patient.id, rx.hospital_id);
+      loadPatientMedicalHistory(data.patient.id, rx.hospital_id, requestSession);
 
       // 4. Restore medicine items with missingFields & needsReview state
       const restoredItems = (data.items || []).map((it) => {
@@ -474,9 +617,19 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
               <select
                 value={selectedHospitalId}
                 onChange={(e) => {
-                  setSelectedHospitalId(e.target.value);
-                  setActiveConsultation(null);
-                  setSelectedPatient(null);
+                  const nextHospitalId = e.target.value;
+                  if (nextHospitalId === selectedHospitalId) return;
+                  if (activeConsultation && hasUnsavedChanges) {
+                    const discard = window.confirm(
+                      'You have unsaved changes in the active consultation. Switch hospital and discard unsaved edits?'
+                    );
+                    if (!discard) return;
+                  }
+                  resetConsultationWorkspace();
+                  setPatients([]);
+                  setHistory([]);
+                  setPatientSearchQuery('');
+                  setSelectedHospitalId(nextHospitalId);
                 }}
                 className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:border-blue-500"
               >
@@ -517,9 +670,11 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => {
-                    if (window.confirm('Leave consultation? Any unsaved edits will be lost.')) {
-                      setActiveConsultation(null);
-                      setSelectedPatient(null);
+                    const promptText = hasUnsavedChanges
+                      ? 'Leave consultation? You have unsaved edits that will be lost.'
+                      : 'Close this consultation workspace?';
+                    if (window.confirm(promptText)) {
+                      resetConsultationWorkspace();
                     }
                   }}
                   className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
@@ -640,7 +795,7 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
               )}
             </div>
 
-            {/* Conservative Allergy Warning Box from Extraction */}
+            {/* Conservative Allergy Warning Box from Extraction / Save / Approval */}
             {allergyWarnings.length > 0 && (
               <div className="rounded-xl bg-amber-50 border-2 border-amber-400 p-4 text-xs text-amber-950 space-y-1">
                 <div className="font-bold text-amber-900 flex items-center gap-1.5">
@@ -652,7 +807,7 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
                   </div>
                 ))}
                 <div className="text-[11px] text-amber-800 pt-1 italic">
-                  Note: This warning is based on patient allergy records. Please exercise clinical discretion.
+                  {safetyNotice || 'Warning is derived only from recorded patient allergies and the limited reference catalog. Absence or presence of warnings does not substitute for independent clinical judgment.'}
                 </div>
               </div>
             )}
@@ -660,7 +815,7 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
             {/* Voice Dictation Component */}
             <VoiceDictation
               transcript={transcript}
-              onTranscriptChange={setTranscript}
+              onTranscriptChange={handleTranscriptChange}
               onExtract={handleExtractFromTranscript}
               extracting={extracting}
               patientId={selectedPatient.id}
@@ -851,8 +1006,12 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
                   <textarea
                     rows={2}
                     value={generalAdvice}
-                    onChange={(e) => setGeneralAdvice(e.target.value)}
+                    onChange={(e) => {
+                      setGeneralAdvice(e.target.value);
+                      setHasUnsavedChanges(true);
+                    }}
                     disabled={prescriptionDraft?.status === 'approved'}
+                    placeholder="Enter general clinical advice only if clinically advised..."
                     className="w-full rounded-lg border border-slate-300 p-2 text-xs text-slate-800 outline-none focus:border-blue-500"
                   />
                 </div>
@@ -864,7 +1023,10 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
                   <input
                     type="date"
                     value={followUpDate}
-                    onChange={(e) => setFollowUpDate(e.target.value)}
+                    onChange={(e) => {
+                      setFollowUpDate(e.target.value);
+                      setHasUnsavedChanges(true);
+                    }}
                     disabled={prescriptionDraft?.status === 'approved'}
                     className="w-full rounded-lg border border-slate-300 p-2 text-xs text-slate-800 outline-none focus:border-blue-500"
                   />
