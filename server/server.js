@@ -11,6 +11,8 @@ import consultationRoutes from './routes/consultations.routes.js';
 import prescriptionRoutes from './routes/prescriptions.routes.js';
 import patientRoutes from './routes/patients.routes.js';
 import medicineRoutes from './routes/medicines.routes.js';
+import speechRoutes from './routes/speech.routes.js';
+import { createSarvamSpeechProvider } from './services/speech/sarvamSpeechProvider.js';
 import {
   createMedicineCatalogRuntime,
   DEFAULT_CATALOG_PATH,
@@ -41,11 +43,20 @@ export async function createApp(customConfig = {}) {
       : String(catalogAutoInitialize).toLowerCase() !== 'false'
   });
   await medicineCatalog.initialize();
+  const sarvamSpeechProvider = createSarvamSpeechProvider({
+    apiKey: config.sarvamApiKey,
+    timeoutMs: config.sarvamSttTimeoutMs,
+    fetchImpl: customConfig.SARVAM_FETCH_IMPL || globalThis.fetch
+  });
 
   const app = express();
   app.locals.config = config;
   app.locals.db = db;
   app.locals.medicineCatalog = medicineCatalog;
+  app.locals.speechProviders = {
+    sarvam: sarvamSpeechProvider,
+    sarvamConfigured: Boolean(config.sarvamApiKey)
+  };
 
   app.use(
     helmet({
@@ -61,6 +72,7 @@ export async function createApp(customConfig = {}) {
   app.use('/api/prescriptions', prescriptionRoutes);
   app.use('/api/patients', patientRoutes);
   app.use('/api/medicines', medicineRoutes);
+  app.use('/api/speech', speechRoutes);
 
   // Healthcheck endpoint used by Docker and readiness tests
   app.get('/api/health', (req, res) => {
@@ -91,7 +103,7 @@ export async function createApp(customConfig = {}) {
       medicineCatalog: medicineCatalog.getPublicState(),
       notices: {
         voicePrivacy:
-          'Web Speech API audio may be processed by your browser speech-recognition provider depending on browser implementation. MediScribe AI never stores raw audio recordings.',
+          'Web Speech API audio may be processed by your browser provider. Sarvam audio is sent only after clinician consent. MediScribe AI does not persist raw audio recordings.',
         doctorVerification:
           'Doctor verification in this prototype is manual demonstration verification by a hospital administrator, not an external medical council check.'
       }

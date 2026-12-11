@@ -14,7 +14,7 @@ The application is a hackathon proof of concept. Its presence of a feature shoul
 
 - Role-based login for doctors, patients, and hospital administrators.
 - Doctor workspace with an active hospital selector, patient search, consultation history, and patient record history subject to hospital and consent checks.
-- Voice dictation in English (India), Hindi (India), and Kannada (India), using the browser’s Web Speech API. The transcript remains editable, and manual typing and sample dictations are available as fallbacks.
+- Modular voice dictation with browser Web Speech, optional Sarvam Saaras v4, editable manual/pasted input, and synthetic demo samples. Speech transcripts remain editable and require clinician review.
 - Catalog-based prescription suggestions with allergy-record warnings. Suggestions are assistive only; the doctor must review them and explicitly verify before approval.
 - Prescription drafts that can be saved, reopened from consultation history, edited, and completed. Approved prescriptions are locked and can be printed from the application.
 - Patient portal for viewing the patient’s own approved prescriptions, managing cross-hospital consent, and reviewing access activity.
@@ -23,9 +23,11 @@ The application is a hackathon proof of concept. Its presence of a feature shoul
 
 ### Voice and API dependencies
 
-The application server does **not** call a paid AI service, external language model, or third-party clinical API, and it does not need external API keys to start in demo mode. Prescription suggestions use local, deterministic matching against the seeded medicine catalog; they are not generated or validated by a medical AI model.
+The application starts without an external speech API key. Sarvam is optional and is called only by the authenticated server when configured with `SARVAM_API_KEY` and after the clinician explicitly consents to send the active recording segment. Raw audio is held in memory for the request and is not stored by this application. Saaras v4 REST accepts clips up to 30 seconds; the UI caps segments at 25 seconds. Set `SARVAM_STT_TIMEOUT_MS` between 1000 and 30000 (default 25000).
 
-Voice recognition depends on browser support for the Web Speech API. A browser’s speech-recognition implementation may process audio through its own provider; this behavior is outside the application’s control. MediScribe AI does not store raw audio recordings. If speech recognition is unavailable or not permitted, users can type or edit the transcript manually.
+The [Sarvam speech-to-text guide](https://docs.sarvam.ai/api/api-guides-tutorials/speech-to-text/overview) documents Saaras v4 language detection and `transcribe`, `codemix`, and `verbatim` output modes. Automatic language detection and Hindi, Kannada, and English selections are exposed; code-mix behavior has not been validated on genuine clinical audio. Provider-returned transcript text is preserved as returned and remains editable.
+
+Browser Web Speech is a separate, browser-dependent provider and may process audio externally. It is never described as Sarvam or Wispr. Manual typing and pasting remain available without speech-provider configuration. The editable transcript field can receive text from external desktop dictation such as Wispr Flow, but MediScribe cannot verify the source and records that text as manual/pasted. Wispr’s [official API documentation](https://api-docs.wisprflow.ai/quickstart) describes an API requiring exclusive organizational approval; no hackathon-specific access was verified, so no direct Wispr API integration is enabled.
 
 ## Roles and workflows
 
@@ -55,9 +57,10 @@ The seeded administrator can sign in and view the associated hospital profile. T
 ```text
 Browser
   React + Vite UI
-  ├─ Browser Web Speech API (optional dictation)
+  ├─ Browser Web Speech API (explicitly selected)
+  ├─ MediaRecorder → authenticated server → Sarvam Saaras v4 (optional, explicit consent)
+  └─ Editable manual / external desktop-dictation text input
   └─ /api requests
-        │
         ├─ Development: Vite proxy → Express on port 3000
         └─ Docker/production: Express serves both API and built UI
               └─ sql.js / SQLite database file
@@ -206,21 +209,22 @@ Run the backend test suite from the repository root:
 npm test
 ```
 
-The latest verified run in this workspace passed **52/52 backend tests**. Coverage includes authentication/configuration, database migration and catalog import behavior, clinical safety, consultation and prescription workflows, patient isolation, consent expiration and revocation, direct record authorization, and synthetic multilingual extraction cases.
+The latest verified run in this workspace passed **84/84 backend tests**. Coverage includes authentication/configuration, database migration and catalog import behavior, clinical safety, consultation and prescription workflows, patient isolation, consent expiration and revocation, speech-provider authorization and error handling, recording lifecycle, and mocked transcription responses.
 
 Docker verification status:
 
 - `docker compose config --quiet` — **passed** (Compose configuration parsed).
-- GitHub Actions **Docker Smoke Test** — **passed** for commit `37ace65` in **54 seconds**.
-- Local Docker testing — **unavailable** because the Docker Desktop daemon was not running (`dockerDesktopLinuxEngine` named pipe not found). A local container startup and `/api/health` check could not be performed.
+- Docker engine — **unavailable** because the Docker Desktop daemon was not running (`dockerDesktopLinuxEngine` named pipe not found); an image build and container startup were not tested.
 
-The frontend production build was also verified with `npm run build:client`.
+The frontend production build passed with `npm run build:client`. An authenticated synthetic-data browser smoke test verified editable manual input, transcript preservation while switching providers, and that browser capture is blocked until explicit consent. No live microphone or external speech-provider call was made.
 
 ## Known limitations
 
 - This is a hackathon prototype, not a clinically validated product, medical device, or regulatory-compliant system. It must not be used to diagnose, prescribe, or manage real patient care.
 - Use synthetic data only. Do not enter protected or identifiable health information.
 - Prescription extraction is deterministic, catalog-limited, and may miss or misinterpret speech. Every suggestion requires clinician review; ambiguous and missing fields are left for review.
-- Speech recognition behavior and audio processing depend on the user’s browser/provider. Manual transcript entry is available as a fallback.
+- Speech accuracy has not been clinically validated. Genuine English, Hindi, Kannada, and code-mixed audio testing requires microphone access and authorized provider credentials; automated speech tests use mocked responses only.
+- Browser speech recognition may use browser-controlled external processing. Sarvam requires a server-side API key and clinician consent; audio is capped by the UI and is not persisted by MediScribe.
+- Wispr Flow is supported only as an external desktop dictation workflow into the editable field. Direct API access is exclusive to approved organizations and was not verified for this hackathon project.
 - Hospital administrator management screens are placeholders; real verification, affiliation administration, and audit review workflows are not implemented.
 - No EHR interoperability, appointment scheduling, encryption-at-rest feature, production identity verification, or deployment hardening is provided.

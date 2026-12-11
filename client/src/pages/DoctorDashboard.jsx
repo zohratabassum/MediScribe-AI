@@ -32,6 +32,8 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
   const [chiefComplaint, setChiefComplaint] = useState('');
   const [diagnosis, setDiagnosis] = useState('');
   const [transcript, setTranscript] = useState('');
+  const [transcriptOrigin, setTranscriptOrigin] = useState('unknown');
+  const [speechLanguage, setSpeechLanguage] = useState('unknown');
   const [extracting, setExtracting] = useState(false);
   const [allergyWarnings, setAllergyWarnings] = useState([]);
   const [safetyNotice, setSafetyNotice] = useState('');
@@ -40,6 +42,8 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
   // Guard against stale async responses across hospital/patient switches
   const workspaceSessionRef = useRef(0);
   const medicineRowKeyRef = useRef(0);
+  const transcriptRef = useRef('');
+  const transcriptOriginRef = useRef('unknown');
 
   function withMedicineRowKey(item) {
     medicineRowKeyRef.current += 1;
@@ -104,6 +108,10 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
     setChiefComplaint('');
     setDiagnosis('');
     setTranscript('');
+    transcriptRef.current = '';
+    transcriptOriginRef.current = 'unknown';
+    setTranscriptOrigin('unknown');
+    setSpeechLanguage('unknown');
     setMedicineItems([]);
     setGeneralAdvice('');
     setFollowUpDate('');
@@ -241,8 +249,27 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
     }
   }
 
-  const handleTranscriptChange = useCallback((nextValueOrUpdater) => {
-    setTranscript(nextValueOrUpdater);
+  const handleTranscriptChange = useCallback((nextValueOrUpdater, source = 'manual') => {
+    const previousTranscript = transcriptRef.current;
+    const nextTranscript = typeof nextValueOrUpdater === 'function'
+      ? nextValueOrUpdater(previousTranscript)
+      : nextValueOrUpdater;
+    const previousOrigin = transcriptOriginRef.current;
+    let nextOrigin = previousOrigin;
+    if (!nextTranscript) {
+      nextOrigin = 'unknown';
+    } else if (source === 'demo') {
+      nextOrigin = 'demo';
+    } else if (!previousTranscript) {
+      nextOrigin = source;
+    } else if (nextTranscript !== previousTranscript) {
+      nextOrigin = previousOrigin === source ? source : 'mixed';
+    }
+
+    transcriptRef.current = nextTranscript;
+    transcriptOriginRef.current = nextOrigin;
+    setTranscript(nextTranscript);
+    setTranscriptOrigin(nextOrigin);
     setHasUnsavedChanges(true);
   }, []);
 
@@ -357,6 +384,8 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
             general_advice: generalAdvice,
             follow_up_date: followUpDate,
             transcript_text: transcript,
+            transcript_origin: transcriptOrigin,
+            speech_language: speechLanguage,
             items: medicineItems
           })
         });
@@ -371,6 +400,8 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
             hospital_id: hospitalIdForSave,
             patient_id: selectedPatient.id,
             transcript_text: transcript,
+            transcript_origin: transcriptOrigin,
+            speech_language: speechLanguage,
             general_advice: generalAdvice,
             follow_up_date: followUpDate,
             items: medicineItems
@@ -575,6 +606,10 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       setActiveConsultation(consult);
       setPrescriptionDraft(rx);
       setTranscript(rx.transcript_text || '');
+      transcriptRef.current = rx.transcript_text || '';
+      transcriptOriginRef.current = rx.transcript_origin || 'unknown';
+      setTranscriptOrigin(rx.transcript_origin || 'unknown');
+      setSpeechLanguage(rx.speech_language || 'unknown');
       setGeneralAdvice(rx.general_advice || '');
       setFollowUpDate(rx.follow_up_date || '');
       setAllergyWarnings(data.allergyWarnings || []);
@@ -866,10 +901,15 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
             {/* Voice Dictation Component */}
             <VoiceDictation
               transcript={transcript}
+              transcriptOrigin={transcriptOrigin}
+              speechLanguage={speechLanguage}
               onTranscriptChange={handleTranscriptChange}
+              onSpeechLanguageChange={setSpeechLanguage}
               onExtract={handleExtractFromTranscript}
               extracting={extracting}
               patientId={selectedPatient.id}
+              consultationId={activeConsultation.id}
+              hospitalId={activeConsultation.hospital_id || selectedHospitalId}
             />
 
             {/* Prescription Draft Editor */}

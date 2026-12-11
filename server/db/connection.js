@@ -194,6 +194,10 @@ export async function openDatabase(dbPath) {
   // Apply schema (CREATE TABLE IF NOT EXISTS — idempotent for existing DBs)
   const schemaSql = fs.readFileSync(SCHEMA_PATH, 'utf8');
   db.exec(schemaSql);
+  const prescriptionColumns = db.prepare('PRAGMA table_info(prescriptions)').all();
+  if (!prescriptionColumns.some((column) => column.name === 'transcript_origin')) {
+    db.exec("ALTER TABLE prescriptions ADD COLUMN transcript_origin TEXT NOT NULL DEFAULT 'unknown'");
+  }
 
   return db;
 }

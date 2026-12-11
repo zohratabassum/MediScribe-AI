@@ -20,6 +20,12 @@ export function loadConfig(overrides = {}) {
   const nodeEnv = env.NODE_ENV || 'development';
   const demoMode = resolveBool(env.DEMO_MODE, nodeEnv !== 'production');
   const port = Number.parseInt(env.PORT || '3000', 10);
+  const sarvamSttTimeoutMs = env.SARVAM_STT_TIMEOUT_MS === undefined || env.SARVAM_STT_TIMEOUT_MS === ''
+    ? 25000
+    : Number(env.SARVAM_STT_TIMEOUT_MS);
+  if (!Number.isInteger(sarvamSttTimeoutMs) || sarvamSttTimeoutMs < 1000 || sarvamSttTimeoutMs > 30000) {
+    throw new Error('Configuration error: SARVAM_STT_TIMEOUT_MS must be an integer from 1000 to 30000.');
+  }
   const dbPath =
   env.DB_PATH === ':memory:'
     ? ':memory:'
@@ -46,6 +52,8 @@ export function loadConfig(overrides = {}) {
     demoMode,
     port: Number.isNaN(port) ? 3000 : port,
     dbPath,
+    sarvamApiKey: String(env.SARVAM_API_KEY || '').trim(),
+    sarvamSttTimeoutMs,
     jwtSecret,
     ephemeralSecret,
     cookieSecure: resolveBool(env.COOKIE_SECURE, false),

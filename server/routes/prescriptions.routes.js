@@ -10,6 +10,20 @@ import { evaluateAllergyConflicts, INCOMPLETE_CATALOG_SAFETY_NOTICE } from '../s
 
 const router = Router();
 const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+const SPEECH_LANGUAGES = new Set(['unknown', 'en-IN', 'hi-IN', 'kn-IN']);
+const TRANSCRIPT_ORIGINS = new Set([
+  'unknown',
+  'manual',
+  'browser_web_speech',
+  'sarvam',
+  'demo',
+  'mixed'
+]);
+
+function isValidSpeechLanguage(value) {
+  return SPEECH_LANGUAGES.has(value) ||
+    (typeof value === 'string' && /^[a-z]{2,3}-[A-Z]{2}$/u.test(value));
+}
 
 function uniqueMatches(text, regex, format = (match) => match[0]) {
   return [...new Set([...text.matchAll(regex)].map(format))];
@@ -208,6 +222,7 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
     hospital_id,
     patient_id,
     speech_language = 'en-IN',
+    transcript_origin = 'manual',
     transcript_text = '',
     general_advice = '',
     follow_up_date = null,
@@ -221,6 +236,9 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
   }
   if (typeof hospital_id !== 'string' || typeof patient_id !== 'string' || typeof consultation_id !== 'string') {
     return res.status(400).json({ error: 'consultation_id, hospital_id, and patient_id must be strings' });
+  }
+  if (!isValidSpeechLanguage(speech_language) || !TRANSCRIPT_ORIGINS.has(transcript_origin)) {
+    return res.status(400).json({ error: 'speech_language or transcript_origin is invalid' });
   }
   if (!db.prepare('SELECT id FROM hospitals WHERE id = ?').get(hospital_id)) {
     return res.status(400).json({ error: 'hospital_id must identify an existing hospital' });
@@ -259,9 +277,9 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
     db.prepare(
       `INSERT INTO prescriptions (
         id, prescription_number, consultation_id, hospital_id, doctor_id, patient_id,
-        status, speech_language, transcript_text, general_advice, follow_up_date,
+        status, speech_language, transcript_origin, transcript_text, general_advice, follow_up_date,
         safety_warnings_acknowledged, last_autosaved_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, 0, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, 0, ?, ?, ?)`
     ).run(
       prescriptionId,
       prescriptionNumber,
@@ -270,6 +288,7 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
       req.doctorProfile.id,
       patient_id,
       speech_language,
+      transcript_origin,
       transcript_text,
       general_advice,
       follow_up_date,
@@ -363,6 +382,15 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
   const nextTranscriptText = hasOwn(body, 'transcript_text')
     ? (body.transcript_text ?? '')
     : existing.transcript_text;
+  const nextSpeechLanguage = hasOwn(body, 'speech_language')
+    ? body.speech_language
+    : existing.speech_language;
+  const nextTranscriptOrigin = hasOwn(body, 'transcript_origin')
+    ? body.transcript_origin
+    : existing.transcript_origin;
+  if (!isValidSpeechLanguage(nextSpeechLanguage) || !TRANSCRIPT_ORIGINS.has(nextTranscriptOrigin)) {
+    return res.status(400).json({ error: 'speech_language or transcript_origin is invalid' });
+  }
 
   const now = new Date().toISOString();
 
@@ -372,10 +400,21 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
        SET general_advice = ?,
            follow_up_date = ?,
            transcript_text = ?,
+           speech_language = ?,
+           transcript_origin = ?,
            last_autosaved_at = ?,
            updated_at = ?
        WHERE id = ?`
-    ).run(nextGeneralAdvice, nextFollowUpDate, nextTranscriptText, now, now, req.params.id);
+    ).run(
+      nextGeneralAdvice,
+      nextFollowUpDate,
+      nextTranscriptText,
+      nextSpeechLanguage,
+      nextTranscriptOrigin,
+      now,
+      now,
+      req.params.id
+    );
 
     if (hasItems) {
       db.prepare('DELETE FROM prescription_items WHERE prescription_id = ?').run(req.params.id);

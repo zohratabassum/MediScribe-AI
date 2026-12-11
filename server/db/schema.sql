@@ -191,6 +191,7 @@ CREATE TABLE IF NOT EXISTS prescriptions (
   status TEXT NOT NULL DEFAULT 'draft'
     CHECK (status IN ('draft', 'approved', 'void')),
   speech_language TEXT NOT NULL DEFAULT 'en-IN',
+  transcript_origin TEXT NOT NULL DEFAULT 'unknown',
   transcript_text TEXT,
   general_advice TEXT,
   follow_up_date TEXT,

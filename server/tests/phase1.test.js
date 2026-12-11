@@ -107,7 +107,9 @@ test('Express /api/health and /api/meta respond correctly in demo mode', async (
     const metaRes = await fetch(`http://127.0.0.1:${port}/api/meta`);
     assert.equal(metaRes.status, 200);
     const m = await metaRes.json();
-    assert.match(m.notices.voicePrivacy, /speech-recognition provider/i);
+    assert.match(m.notices.voicePrivacy, /Web Speech API/i);
+    assert.match(m.notices.voicePrivacy, /Sarvam audio is sent only after clinician consent/i);
+    assert.match(m.notices.voicePrivacy, /does not persist raw audio recordings/i);
     assert.match(m.notices.doctorVerification, /manual demonstration verification/i);
   } finally {
     await new Promise((resolve) => server.close(resolve));
