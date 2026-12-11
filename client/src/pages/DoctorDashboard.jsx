@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import VoiceDictation from '../components/VoiceDictation.jsx';
+import MedicineAutocomplete from '../components/MedicineAutocomplete.jsx';
 import PrescriptionPrintModal from '../components/PrescriptionPrintModal.jsx';
 
 function readableList(value) {
@@ -38,10 +39,18 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
 
   // Guard against stale async responses across hospital/patient switches
   const workspaceSessionRef = useRef(0);
+  const medicineRowKeyRef = useRef(0);
+
+  function withMedicineRowKey(item) {
+    medicineRowKeyRef.current += 1;
+    return { ...item, _uiKey: `medicine-row-${medicineRowKeyRef.current}` };
+  }
 
   // Prescription items & advice
   const [prescriptionDraft, setPrescriptionDraft] = useState(null);
   const [medicineItems, setMedicineItems] = useState([]);
+  const [medicineCatalogStatus, setMedicineCatalogStatus] = useState(null);
+  const [medicineCatalogStatusError, setMedicineCatalogStatusError] = useState('');
   const [generalAdvice, setGeneralAdvice] = useState('');
   const [followUpDate, setFollowUpDate] = useState('');
   const [savingDraft, setSavingDraft] = useState(false);
@@ -60,6 +69,32 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
   const [loadingPatientHistory, setLoadingPatientHistory] = useState(false);
   const [patientHistoryError, setPatientHistoryError] = useState('');
   const [showHistorySection, setShowHistorySection] = useState(true);
+
+  useEffect(() => {
+    if (!isVerified) {
+      setMedicineCatalogStatus(null);
+      setMedicineCatalogStatusError('');
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    fetch('/api/medicines/status', {
+      credentials: 'include',
+      signal: controller.signal
+    })
+      .then(async (response) => {
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Catalog status is unavailable');
+        setMedicineCatalogStatus(result.catalog);
+        setMedicineCatalogStatusError('');
+      })
+      .catch((error) => {
+        if (error.name === 'AbortError') return;
+        setMedicineCatalogStatusError('Catalog status is unavailable. Manual medicine entry remains available.');
+      });
+
+    return () => controller.abort();
+  }, [isVerified]);
 
   function resetConsultationWorkspace() {
     workspaceSessionRef.current += 1;
@@ -231,7 +266,7 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
       if (workspaceSessionRef.current !== requestSession) return;
       if (res.ok) {
         const data = await res.json();
-        setMedicineItems(data.extractedItems || []);
+        setMedicineItems((data.extractedItems || []).map(withMedicineRowKey));
         setAllergyWarnings(data.allergyWarnings || []);
         setSafetyNotice(data.safetyNotice || '');
         setHasUnsavedChanges(true);
@@ -257,26 +292,42 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
   function handleAddMedicineRow() {
     setMedicineItems([
       ...medicineItems,
-      {
+      withMedicineRowKey({
+        medicine_id: null,
         medicine_name: '',
         strength: '',
         dosage: '',
         frequency: '',
         duration: '',
         instructions: ''
-      }
+      })
     ]);
     setHasUnsavedChanges(true);
   }
 
   function handleUpdateMedicineItem(index, field, value) {
     const updated = [...medicineItems];
-    updated[index] = { ...updated[index], [field]: value };
+    const previous = updated[index];
+    updated[index] = { ...previous, [field]: value };
+    if (field === 'medicine_name' && value !== previous.medicine_name) {
+      updated[index].medicine_id = null;
+    }
     // Clear field from missingFields if user filled it
     if (updated[index].missingFields && value && value.trim()) {
       updated[index].missingFields = updated[index].missingFields.filter(f => f !== field);
       updated[index].needsReview = updated[index].missingFields.length > 0;
     }
+    setMedicineItems(updated);
+    setHasUnsavedChanges(true);
+  }
+
+  function handleSelectMedicine(index, candidate, selectedName) {
+    const updated = [...medicineItems];
+    updated[index] = {
+      ...updated[index],
+      medicine_name: selectedName,
+      medicine_id: candidate.legacyMedicineId || null
+    };
     setMedicineItems(updated);
     setHasUnsavedChanges(true);
   }
@@ -864,6 +915,34 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
                 </div>
               )}
 
+              {(medicineCatalogStatusError || medicineCatalogStatus) && (
+                <div
+                  className={`rounded-md border px-3 py-2 text-xs ${
+                    medicineCatalogStatusError ||
+                    medicineCatalogStatus?.status !== 'ready' ||
+                    medicineCatalogStatus?.matcherStatus === 'unavailable'
+                      ? 'border-amber-200 bg-amber-50 text-amber-900'
+                      : 'border-blue-200 bg-blue-50 text-blue-900'
+                  }`}
+                  role="status"
+                  aria-live="polite"
+                >
+                  {medicineCatalogStatusError
+                    ? medicineCatalogStatusError
+                    : medicineCatalogStatus.matcherStatus === 'unavailable'
+                      ? 'Medicine search is unavailable. Manual medicine entry remains available.'
+                      : medicineCatalogStatus.status === 'ready'
+                        ? `Terminology catalog ready (${medicineCatalogStatus.termCount.toLocaleString()} terms, ${medicineCatalogStatus.sourceVersion}). ${
+                          medicineCatalogStatus.matcherStatus === 'ready'
+                            ? 'Search index ready.'
+                            : 'Search index initializes when you search.'
+                        }`
+                        : medicineCatalogStatus.status === 'degraded'
+                          ? 'Terminology catalog is incomplete or out of date. Existing entries and legacy references remain available; verify medicine names manually.'
+                          : 'Full terminology catalog is unavailable. Legacy references and manual medicine entry remain available.'}
+                </div>
+              )}
+
               {/* Medicine Table / Rows */}
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -901,16 +980,16 @@ export default function DoctorDashboard({ user, profile, onLogout }) {
                         ].filter(Boolean);
 
                         return (
-                          <tr key={idx} className={`hover:bg-slate-50/50 ${needsReview ? 'bg-amber-50/30' : ''}`}>
+                          <tr key={item.id || item._uiKey || idx} className={`hover:bg-slate-50/50 ${needsReview ? 'bg-amber-50/30' : ''}`}>
                             <td className="py-2 px-3 font-mono text-slate-400">{idx + 1}</td>
                             <td className="py-2 px-2">
-                              <input
-                                type="text"
+                              <MedicineAutocomplete
+                                label={`Medicine name for item ${idx + 1}`}
                                 value={item.medicine_name || ''}
-                                onChange={(e) => handleUpdateMedicineItem(idx, 'medicine_name', e.target.value)}
+                                onChange={(value) => handleUpdateMedicineItem(idx, 'medicine_name', value)}
+                                onSelect={(candidate, selectedName) => handleSelectMedicine(idx, candidate, selectedName)}
+                                onCatalogStatus={setMedicineCatalogStatus}
                                 disabled={prescriptionDraft?.status === 'approved'}
-                                placeholder="e.g. Paracetamol"
-                                className={`w-full rounded border p-1.5 text-xs text-slate-800 font-medium outline-none focus:border-blue-500 ${!item.medicine_name?.trim() ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200'}`}
                               />
                             </td>
                             <td className="py-2 px-2">

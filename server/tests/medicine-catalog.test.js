@@ -207,7 +207,8 @@ test('an imported local catalog remains available when the app starts without ne
       DB_PATH: dbPath,
       NODE_ENV: 'development',
       DEMO_MODE: 'true',
-      JWT_SECRET: ''
+      JWT_SECRET: '',
+      MEDICINE_CATALOG_AUTO_INIT: 'false'
     });
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM medicine_catalog_entries').get().count, 1);
 

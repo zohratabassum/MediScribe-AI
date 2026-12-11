@@ -83,7 +83,11 @@ To import the bundled snapshot into the configured database, stop any running se
 npm --prefix server run import:catalog
 ```
 
-The importer is transactional and idempotent. It runs locally from the bundled JSONL file, does not download data, and can be run again to report skipped records. Catalog loading is explicit; normal application startup neither downloads nor bulk-imports terminology. For Docker volumes, run the importer in a one-off container while the application is stopped:
+The importer is transactional and idempotent. It runs locally from the bundled JSONL file and never downloads data. On startup, the application compares a small bundled version manifest with the catalog import marker and stored concept/term counts. It imports the snapshot only when the persistent database is missing or out of date; existing Phase 2A databases are verified without reimporting. Catalog initialization failures leave the app running with the legacy medicine catalog when available and are reflected in health and catalog status. Ephemeral `DB_PATH=:memory:` runs use the legacy fallback unless `MEDICINE_CATALOG_AUTO_INIT=true` is set.
+
+Verified doctors can check readiness with `GET /api/medicines/status` and search with `GET /api/medicines/search?q=<name>&limit=8`. Search is bounded, authenticated, and non-caching; candidates require explicit selection in the prescription workspace. The in-memory matcher is shared per server process and built on the first search rather than on every request.
+
+To explicitly import or update a persistent database, stop any running server first, then run:
 
 ```bash
 docker compose run --rm --no-deps --entrypoint node mediscribe server/scripts/importMedicineCatalog.js

@@ -10,6 +10,12 @@ import authRoutes from './routes/auth.routes.js';
 import consultationRoutes from './routes/consultations.routes.js';
 import prescriptionRoutes from './routes/prescriptions.routes.js';
 import patientRoutes from './routes/patients.routes.js';
+import medicineRoutes from './routes/medicines.routes.js';
+import {
+  createMedicineCatalogRuntime,
+  DEFAULT_CATALOG_PATH,
+  DEFAULT_MANIFEST_PATH
+} from './services/medicineCatalogRuntime.js';
 
 export async function createApp(customConfig = {}) {
   const config = loadConfig(customConfig);
@@ -19,9 +25,27 @@ export async function createApp(customConfig = {}) {
     seedDatabase(db);
   }
 
+  const catalogAutoInitialize = customConfig.MEDICINE_CATALOG_AUTO_INIT ??
+    process.env.MEDICINE_CATALOG_AUTO_INIT;
+  const medicineCatalog = createMedicineCatalogRuntime(db, {
+    catalogPath:
+      customConfig.MEDICINE_CATALOG_PATH ||
+      process.env.MEDICINE_CATALOG_PATH ||
+      DEFAULT_CATALOG_PATH,
+    manifestPath:
+      customConfig.MEDICINE_CATALOG_MANIFEST_PATH ||
+      process.env.MEDICINE_CATALOG_MANIFEST_PATH ||
+      DEFAULT_MANIFEST_PATH,
+    autoInitialize: catalogAutoInitialize === undefined
+      ? config.dbPath !== ':memory:'
+      : String(catalogAutoInitialize).toLowerCase() !== 'false'
+  });
+  await medicineCatalog.initialize();
+
   const app = express();
   app.locals.config = config;
   app.locals.db = db;
+  app.locals.medicineCatalog = medicineCatalog;
 
   app.use(
     helmet({
@@ -36,6 +60,7 @@ export async function createApp(customConfig = {}) {
   app.use('/api/consultations', consultationRoutes);
   app.use('/api/prescriptions', prescriptionRoutes);
   app.use('/api/patients', patientRoutes);
+  app.use('/api/medicines', medicineRoutes);
 
   // Healthcheck endpoint used by Docker and readiness tests
   app.get('/api/health', (req, res) => {
@@ -49,7 +74,8 @@ export async function createApp(customConfig = {}) {
         status: 'ok',
         db: row?.ok === 1 ? 'connected' : 'error',
         demoMode: config.demoMode,
-        counts
+        counts,
+        medicineCatalog: medicineCatalog.getPublicState()
       });
     } catch (error) {
       return res.status(500).json({ status: 'error', db: 'disconnected' });
@@ -62,6 +88,7 @@ export async function createApp(customConfig = {}) {
       app: 'MediScribe AI',
       phase: 1,
       demoMode: config.demoMode,
+      medicineCatalog: medicineCatalog.getPublicState(),
       notices: {
         voicePrivacy:
           'Web Speech API audio may be processed by your browser speech-recognition provider depending on browser implementation. MediScribe AI never stores raw audio recordings.',

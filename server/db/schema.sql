@@ -172,6 +172,14 @@ CREATE TABLE IF NOT EXISTS medicine_catalog_formulations (
   PRIMARY KEY(entry_id, source_record_id)
 );
 
+CREATE TABLE IF NOT EXISTS medicine_catalog_imports (
+  source_name TEXT PRIMARY KEY,
+  source_version TEXT NOT NULL,
+  record_count INTEGER NOT NULL,
+  term_count INTEGER NOT NULL,
+  imported_at TEXT NOT NULL
+);
+
 -- 9. Prescriptions (drafts and doctor-approved records; raw audio is never stored)
 CREATE TABLE IF NOT EXISTS prescriptions (
   id TEXT PRIMARY KEY,

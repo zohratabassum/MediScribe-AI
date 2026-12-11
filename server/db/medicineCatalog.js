@@ -217,6 +217,23 @@ export function importMedicineCatalog(db, records) {
           deleteEntry.run(entry.id);
         }
       }
+
+      const termCount = db.prepare(`
+        SELECT COUNT(*) AS count
+        FROM medicine_catalog_terms t
+        JOIN medicine_catalog_entries e ON e.id = t.entry_id
+        WHERE e.source_name = ? AND e.source_version = ?
+      `).get(sourceName, snapshot.version).count;
+      db.prepare(`
+        INSERT INTO medicine_catalog_imports
+          (source_name, source_version, record_count, term_count, imported_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(source_name) DO UPDATE SET
+          source_version = excluded.source_version,
+          record_count = excluded.record_count,
+          term_count = excluded.term_count,
+          imported_at = excluded.imported_at
+      `).run(sourceName, snapshot.version, snapshot.recordIds.size, termCount, now);
     }
 
     return { inserted, updated, skipped };

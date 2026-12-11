@@ -3,14 +3,17 @@ const METHOD_ORDER = {
   case_insensitive: 1,
   unicode_normalized: 2,
   normalized: 3,
-  fuzzy: 4,
-  phonetic: 5
+  prefix: 4,
+  fuzzy: 5,
+  phonetic: 6
 };
 const MAX_GRAM_POSTING_SIZE = 256;
 const MAX_GRAMS_PER_QUERY = 8;
 const MAX_FUZZY_ALIASES = 64;
 const MAX_PHONETIC_ALIASES = 64;
 const MAX_RETURNED_CANDIDATES = 10;
+const MAX_PREFIX_ALIASES = 256;
+const MAX_PREFIX_RECORDS = 256;
 const MAX_QUERY_CACHE_SIZE = 512;
 const MIN_FUZZY_LENGTH = 6;
 const MAX_FUZZY_LENGTH = 80;
@@ -142,6 +145,48 @@ function compareRankedMatches(left, right) {
     left.candidate.sourceRecordId.localeCompare(right.candidate.sourceRecordId);
 }
 
+function serializeCandidate(match) {
+  return {
+    terminologyId: match.candidate.catalogEntryId,
+    sourceRecordId: match.candidate.sourceRecordId,
+    canonicalName: match.candidate.canonicalName,
+    matchedTerminology: {
+      term: match.value,
+      kind: match.kind,
+      language: match.language,
+      sourceTermType: match.sourceTermType
+    },
+    sourceIdentifier: match.candidate.sourceIdentifier,
+    legacyMedicineId: match.candidate.legacyMedicineId,
+    matchingMethod: match.method,
+    similarityScore: Number(match.similarityScore.toFixed(4)),
+    source: {
+      name: match.candidate.sourceName,
+      version: match.candidate.sourceVersion,
+      url: match.candidate.sourceUrl,
+      verificationDate: match.candidate.verificationDate
+    },
+    regionalApplicability: match.candidate.region
+  };
+}
+
+function serializedCandidateKey(candidate) {
+  return candidate.legacyMedicineId
+    ? `legacy:${candidate.legacyMedicineId}`
+    : `catalog:${candidate.terminologyId}`;
+}
+
+function lowerBound(values, query) {
+  let low = 0;
+  let high = values.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (values[middle] < query) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
 function parseBrandNames(raw, medicineId) {
   const brands = JSON.parse(raw || '[]');
   if (!Array.isArray(brands) || brands.some((brand) => typeof brand !== 'string')) {
@@ -196,6 +241,7 @@ export function createMedicineMatcher(db) {
     db,
     lexicon: new Map(),
     trie: new Map(),
+    sortedAliases: [],
     trigramIndex: new Map(),
     phoneticIndex: new Map(),
     queryCache: new Map(),
@@ -203,6 +249,7 @@ export function createMedicineMatcher(db) {
     refresh() {
       this.lexicon = new Map();
       this.trie = new Map();
+      this.sortedAliases = [];
       this.trigramIndex = new Map();
       this.phoneticIndex = new Map();
       this.queryCache.clear();
@@ -310,6 +357,7 @@ export function createMedicineMatcher(db) {
     },
     _buildIndexes() {
       const aliases = [...this.lexicon.keys()].sort();
+      this.sortedAliases = aliases;
       let trieNodes = 1;
 
       for (const alias of aliases) {
@@ -487,28 +535,7 @@ export function createMedicineMatcher(db) {
       const returnedMatches = matches.slice(0, MAX_RETURNED_CANDIDATES);
       const truncated = candidateResult.truncated || matches.length > MAX_RETURNED_CANDIDATES;
       const ambiguous = matches.length > 1 || truncated;
-      const candidates = returnedMatches.map((match) => ({
-        terminologyId: match.candidate.catalogEntryId,
-        sourceRecordId: match.candidate.sourceRecordId,
-        canonicalName: match.candidate.canonicalName,
-        matchedTerminology: {
-          term: match.value,
-          kind: match.kind,
-          language: match.language,
-          sourceTermType: match.sourceTermType
-        },
-        sourceIdentifier: match.candidate.sourceIdentifier,
-        legacyMedicineId: match.candidate.legacyMedicineId,
-        matchingMethod: match.method,
-        similarityScore: Number(match.similarityScore.toFixed(4)),
-        source: {
-          name: match.candidate.sourceName,
-          version: match.candidate.sourceVersion,
-          url: match.candidate.sourceUrl,
-          verificationDate: match.candidate.verificationDate
-        },
-        regionalApplicability: match.candidate.region
-      }));
+      const candidates = returnedMatches.map(serializeCandidate);
       const primary = candidates[0] || null;
       const requiresConfirmation =
         !primary ||
@@ -526,6 +553,104 @@ export function createMedicineMatcher(db) {
         candidatesTruncated: truncated,
         ambiguityStatus: !primary ? 'unknown' : ambiguous ? 'ambiguous' : 'unambiguous',
         confirmationRequired: requiresConfirmation,
+        autoSubstitutionAllowed: false,
+        similarityScoreSemantics: 'String similarity only; not a clinical probability.'
+      };
+    },
+    search(input, limit = 8) {
+      if (typeof input !== 'string') {
+        throw new TypeError('Medicine search query must be a string');
+      }
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_RETURNED_CANDIDATES) {
+        throw new RangeError(`Medicine search limit must be between 1 and ${MAX_RETURNED_CANDIDATES}`);
+      }
+
+      const normalized = normalizeMedicineText(input);
+      if (!normalized) {
+        return {
+          originalInput: input,
+          status: 'unknown',
+          match: null,
+          candidates: [],
+          alternatives: [],
+          candidateCount: 0,
+          candidatesTruncated: false,
+          ambiguityStatus: 'unknown',
+          confirmationRequired: true,
+          autoSubstitutionAllowed: false,
+          similarityScoreSemantics: 'String similarity only; not a clinical probability.'
+        };
+      }
+
+      const ranked = new Map();
+      let candidatesTruncated = false;
+      const addCandidate = (candidate) => {
+        const key = serializedCandidateKey(candidate);
+        const current = ranked.get(key);
+        if (!current || METHOD_ORDER[candidate.matchingMethod] < METHOD_ORDER[current.matchingMethod]) {
+          ranked.set(key, candidate);
+        }
+      };
+
+      const direct = this.matchName(input);
+      for (const candidate of direct.candidates) addCandidate(candidate);
+      candidatesTruncated = direct.candidatesTruncated;
+
+      const start = lowerBound(this.sortedAliases, normalized);
+      let visitedAliases = 0;
+      let visitedRecords = 0;
+      for (let index = start; index < this.sortedAliases.length; index += 1) {
+        const alias = this.sortedAliases[index];
+        if (!alias.startsWith(normalized)) break;
+        if (alias !== normalized) {
+          visitedAliases += 1;
+          for (const record of this.lexicon.get(alias) || []) {
+            if (visitedRecords >= MAX_PREFIX_RECORDS) {
+              candidatesTruncated = true;
+              break;
+            }
+            visitedRecords += 1;
+            addCandidate(serializeCandidate({
+              ...record,
+              method: 'prefix',
+              similarityScore: normalized.length / alias.length
+            }));
+          }
+          if (visitedRecords >= MAX_PREFIX_RECORDS || visitedAliases >= MAX_PREFIX_ALIASES) {
+            candidatesTruncated = true;
+            break;
+          }
+        }
+      }
+
+      const matches = [...ranked.values()].sort((left, right) =>
+        METHOD_ORDER[left.matchingMethod] - METHOD_ORDER[right.matchingMethod] ||
+        right.similarityScore - left.similarityScore ||
+        left.canonicalName.localeCompare(right.canonicalName) ||
+        left.sourceRecordId.localeCompare(right.sourceRecordId)
+      );
+      const candidates = matches.slice(0, limit);
+      candidatesTruncated ||= matches.length > limit;
+      const ambiguous = matches.length > 1 || candidatesTruncated;
+      for (const candidate of candidates) {
+        candidate.confirmationRequired =
+          ambiguous ||
+          candidate.matchingMethod === 'prefix' ||
+          candidate.matchingMethod === 'fuzzy' ||
+          candidate.matchingMethod === 'phonetic';
+      }
+      const primary = candidates[0] || null;
+
+      return {
+        originalInput: input,
+        status: !primary ? 'unknown' : ambiguous ? 'ambiguous' : 'matched',
+        match: primary,
+        candidates,
+        alternatives: candidates.slice(1),
+        candidateCount: matches.length,
+        candidatesTruncated,
+        ambiguityStatus: !primary ? 'unknown' : ambiguous ? 'ambiguous' : 'unambiguous',
+        confirmationRequired: !primary || ambiguous || primary.confirmationRequired,
         autoSubstitutionAllowed: false,
         similarityScoreSemantics: 'String similarity only; not a clinical probability.'
       };

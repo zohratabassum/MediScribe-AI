@@ -224,6 +224,30 @@ test('matcher cache refreshes after a catalog import', async () => {
   db.close();
 });
 
+test('search combines exact, prefix, fuzzy, and phonetic candidates within the requested limit', async () => {
+  const db = await createFixtureDb({
+    records: [
+      catalogRecord('SYN-011', 'qelvetracin', [
+        { value: 'Brand Qelvetra', kind: 'brand', language: 'en', sourceTermType: 'BN' },
+        { value: 'qelvetracin sodium', kind: 'alias', language: 'en', sourceTermType: 'SY' }
+      ]),
+      catalogRecord('SYN-012', 'qelvitracin')
+    ]
+  });
+  const matcher = createMedicineMatcher(db);
+
+  assert.equal(matcher.search('qelvetracin').match.matchingMethod, 'exact');
+  assert.equal(matcher.search('Brand Qel').match.matchingMethod, 'prefix');
+  assert.equal(matcher.search('qelvetracim').match.matchingMethod, 'fuzzy');
+  const phonetic = matcher.search('qilvitrucin');
+  assert.equal(phonetic.status, 'ambiguous');
+  assert.ok(phonetic.candidates.some((candidate) => candidate.matchingMethod === 'phonetic'));
+  assert.equal(matcher.search('qelv', 1).candidates.length, 1);
+  assert.equal(matcher.search('qelv', 1).candidatesTruncated, true);
+  assert.equal(matcher.search('unmatched synthetic phrase').status, 'unknown');
+  db.close();
+});
+
 test('large catalogs use bounded fuzzy candidate retrieval', async () => {
   const db = await openDatabase(':memory:');
   const insertEntry = db.prepare(`
