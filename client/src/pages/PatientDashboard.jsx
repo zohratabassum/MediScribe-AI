@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import PrescriptionPrintModal from '../components/PrescriptionPrintModal.jsx';
+import AppearanceControl from '../components/AppearanceControl.jsx';
 
 const auditActionLabels = {
   USER_LOGIN: 'Signed in',
@@ -19,7 +20,7 @@ function friendlyAuditAction(action) {
   return auditActionLabels[action] || action.toLowerCase().replaceAll('_', ' ');
 }
 
-export default function PatientDashboard({ user, profile, onLogout }) {
+export default function PatientDashboard({ user, profile, onLogout, appearance = 'system', onAppearanceChange }) {
   // Navigation tabs: 'records' | 'consent' | 'activity'
   const [activeTab, setActiveTab] = useState('records');
 
@@ -263,7 +264,8 @@ export default function PatientDashboard({ user, profile, onLogout }) {
               <p className="text-xs text-teal-700 font-medium">Patient Health Portal</p>
             </div>
           </div>
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-3">
+            <AppearanceControl appearance={appearance} onChange={onAppearanceChange} compact />
             <div className="text-right hidden sm:block">
               <div className="text-sm font-semibold text-slate-900">{user.full_name}</div>
               <div className="text-xs text-slate-500">{user.email}</div>

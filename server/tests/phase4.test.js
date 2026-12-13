@@ -589,8 +589,10 @@ test('Phase 4 regression: medicine fields stay with each explicit medicine menti
     );
     assert.equal(response.status, 200);
     assert.equal(response.json.extractedItems.length, 2);
-    const paracetamol = response.json.extractedItems.find((item) => item.medicine_id.endsWith('000000000001'));
-    const azithromycin = response.json.extractedItems.find((item) => item.medicine_id.endsWith('000000000005'));
+    const paracetamol = response.json.extractedItems.find((item) =>
+      `${item.canonical_medicine_name} ${item.medicine_name}`.toLowerCase().includes('paracetamol'));
+    const azithromycin = response.json.extractedItems.find((item) =>
+      `${item.canonical_medicine_name} ${item.medicine_name}`.toLowerCase().includes('azithromycin'));
     assert.deepEqual(
       [paracetamol.strength, paracetamol.dosage, paracetamol.frequency, paracetamol.duration, paracetamol.instructions],
       ['650 mg', '1 tablet', 'Twice daily (1-0-1)', '3 days', 'After food']
@@ -601,10 +603,12 @@ test('Phase 4 regression: medicine fields stay with each explicit medicine menti
     );
 
     const ambiguous = await extract(
-      'Paracetamol 500 mg or 650 mg, 1 tablet once daily or twice daily. Azithromycin.'
+      'Prescribe Paracetamol 500 mg or 650 mg, 1 tablet once daily or twice daily. Prescribe Azithromycin.'
     );
-    const unclearParacetamol = ambiguous.json.extractedItems.find((item) => item.medicine_id.endsWith('000000000001'));
-    const unclearAzithromycin = ambiguous.json.extractedItems.find((item) => item.medicine_id.endsWith('000000000005'));
+    const unclearParacetamol = ambiguous.json.extractedItems.find((item) =>
+      `${item.canonical_medicine_name} ${item.medicine_name}`.toLowerCase().includes('paracetamol'));
+    const unclearAzithromycin = ambiguous.json.extractedItems.find((item) =>
+      `${item.canonical_medicine_name} ${item.medicine_name}`.toLowerCase().includes('azithromycin'));
     assert.equal(unclearParacetamol.strength, '');
     assert.equal(unclearParacetamol.frequency, '');
     assert.equal(unclearParacetamol.duration, '');
@@ -618,8 +622,10 @@ test('Phase 4 regression: medicine fields stay with each explicit medicine menti
       'Paracetamol 650 mg 1 tablet din mein do baar 3 din खाने के बाद. Azithromycin 250 mg 1 tablet ondhu sala 2 dina ಊಟದ ನಂತರ.'
     );
     assert.equal(multilingual.status, 200);
-    const hindi = multilingual.json.extractedItems.find((item) => item.medicine_id.endsWith('000000000001'));
-    const kannada = multilingual.json.extractedItems.find((item) => item.medicine_id.endsWith('000000000005'));
+    const hindi = multilingual.json.extractedItems.find((item) =>
+      `${item.canonical_medicine_name} ${item.medicine_name}`.toLowerCase().includes('paracetamol'));
+    const kannada = multilingual.json.extractedItems.find((item) =>
+      `${item.canonical_medicine_name} ${item.medicine_name}`.toLowerCase().includes('azithromycin'));
     assert.equal(hindi.frequency, 'Twice daily (1-0-1)');
     assert.equal(hindi.duration, '3 days');
     assert.equal(hindi.instructions, 'After food');

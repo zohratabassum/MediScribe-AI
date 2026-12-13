@@ -58,11 +58,75 @@ router.get('/patients', requireAuth, requireVerifiedDoctor, (req, res) => {
 });
 
 /**
+ * GET /api/consultations/appointments
+ * List appointments assigned to the verified doctor at the selected hospital.
+ */
+router.get('/appointments', requireAuth, requireVerifiedDoctor, (req, res) => {
+  const { hospitalId, status } = req.query;
+  const { db } = req.app.locals;
+
+  if (typeof hospitalId !== 'string' || !hospitalId) {
+    return res.status(400).json({ error: 'hospitalId query parameter is required' });
+  }
+  const affiliation = checkDoctorHospitalAffiliation(db, req.doctorProfile.id, hospitalId);
+  if (!affiliation) {
+    return res.status(403).json({ error: 'You are not actively affiliated with this hospital' });
+  }
+
+  const filterStatus = typeof status === 'string' && ['scheduled', 'completed', 'cancelled'].includes(status)
+    ? status
+    : null;
+
+  const appointments = db.prepare(
+    `SELECT a.id, a.hospital_id, a.doctor_id, a.patient_id, a.scheduled_at, a.status, a.created_at,
+            p.patient_code, p.full_name, p.phone, p.date_of_birth, p.gender, p.blood_group,
+            p.allergies_json, p.chronic_conditions_json, p.primary_hospital_id
+     FROM appointments a
+     JOIN patient_profiles p ON p.id = a.patient_id
+     WHERE a.hospital_id = ? AND a.doctor_id = ?
+       AND (? IS NULL OR a.status = ?)
+     ORDER BY CASE WHEN a.status = 'scheduled' THEN 0 ELSE 1 END ASC, a.scheduled_at ASC
+     LIMIT 100`
+  ).all(hospitalId, req.doctorProfile.id, filterStatus, filterStatus);
+
+  return res.json({ appointments });
+});
+
+router.post('/patients', requireAuth, requireVerifiedDoctor, (req, res) => {
+  const { db, config } = req.app.locals;
+  const { hospitalId, full_name, phone, date_of_birth, gender, allergies = '' } = req.body || {};
+  if (typeof hospitalId !== 'string' || !checkDoctorHospitalAffiliation(db, req.doctorProfile.id, hospitalId)) {
+    return res.status(403).json({ error: 'An active affiliation is required.' });
+  }
+  const now = new Date().toISOString();
+  if (![full_name,phone,date_of_birth,gender].every(v => typeof v === 'string' && v.trim() && v.length <= 120) ||
+      !/^\+?\d{7,15}$/.test(phone) || typeof allergies !== 'string' || allergies.length > 500 ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(date_of_birth) || !Number.isFinite(Date.parse(date_of_birth)) ||
+      new Date(date_of_birth).toISOString().slice(0,10) !== date_of_birth || date_of_birth > now.slice(0,10)) {
+    return res.status(400).json({ error: 'Check patient details, birth date and phone digits.' });
+  }
+  if (db.prepare('SELECT id FROM patient_profiles WHERE primary_hospital_id=? AND lower(full_name)=lower(?) AND date_of_birth=? AND phone=?')
+    .get(hospitalId,full_name.trim(),date_of_birth,phone)) {
+    return res.status(409).json({ error: 'Matching local record exists. Search before registering.' });
+  }
+  const id = crypto.randomUUID();
+  const patient_code = 'MS-' + crypto.randomBytes(6).toString('hex').toUpperCase();
+  db.transaction(() => {
+    db.prepare('INSERT INTO patient_profiles (id,patient_code,full_name,phone,date_of_birth,gender,allergies_json,primary_hospital_id,created_by_user_id,is_demo,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(id,patient_code,full_name.trim(),phone,date_of_birth,gender.trim(),
+        JSON.stringify(allergies.split(',').map(s => s.trim()).filter(Boolean)),hospitalId,req.user.id,Number(config.demoMode),now,now);
+    db.prepare("INSERT INTO audit_logs (id,actor_user_id,actor_role,action,entity_type,entity_id,hospital_id,created_at) VALUES (?,?,'doctor','PATIENT_REGISTERED','patient',?,?,?)")
+      .run(crypto.randomUUID(),req.user.id,id,hospitalId,now);
+  })();
+  res.status(201).json({ patient_code });
+});
+
+/**
  * POST /api/consultations
  * Starts a new clinical consultation for an authorized patient.
  */
 router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
-  const { hospital_id, patient_id, chief_complaint, clinical_notes, diagnosis } = req.body ?? {};
+  const { hospital_id, patient_id, appointment_id, chief_complaint, clinical_notes, diagnosis } = req.body ?? {};
   const { db } = req.app.locals;
 
   if (typeof hospital_id !== 'string' || !hospital_id || typeof patient_id !== 'string' || !patient_id) {
@@ -98,32 +162,60 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
   const consultationId = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  // Create consultation
-  db.prepare(
-    `INSERT INTO consultations (
-      id, hospital_id, doctor_id, patient_id, status, chief_complaint, clinical_notes,
-      diagnosis, started_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?)`
-  ).run(
-    consultationId,
-    hospital_id,
-    req.doctorProfile.id,
-    patient_id,
-    chief_complaint || 'General Consultation',
-    clinical_notes || '',
-    diagnosis || '',
-    now,
-    now,
-    now
-  );
+  let linkedAppointment = null;
+  if (typeof appointment_id === 'string' && appointment_id.trim()) {
+    linkedAppointment = db.prepare(
+      `SELECT id, status FROM appointments
+       WHERE id = ? AND hospital_id = ? AND doctor_id = ? AND patient_id = ?`
+    ).get(appointment_id.trim(), hospital_id, req.doctorProfile.id, patient_id);
+    if (!linkedAppointment) {
+      return res.status(404).json({ error: 'Assigned appointment was not found for this doctor and patient' });
+    }
+    if (linkedAppointment.status !== 'scheduled') {
+      return res.status(409).json({ error: 'Only scheduled appointments can be started as a consultation' });
+    }
+  }
 
-  // Append-only audit log
-  try {
+  // Create consultation (and mark linked appointment completed atomically)
+  db.transaction(() => {
     db.prepare(
-      `INSERT INTO audit_logs (id, actor_user_id, actor_role, action, entity_type, entity_id, hospital_id, metadata_json, created_at)
-       VALUES (?, ?, 'doctor', 'CONSULTATION_STARTED', 'consultation', ?, ?, '{}', ?)`
-    ).run(crypto.randomUUID(), req.user.id, consultationId, hospital_id, now);
-  } catch (_) { }
+      `INSERT INTO consultations (
+        id, hospital_id, doctor_id, patient_id, status, chief_complaint, clinical_notes,
+        diagnosis, started_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?)`
+    ).run(
+      consultationId,
+      hospital_id,
+      req.doctorProfile.id,
+      patient_id,
+      chief_complaint || 'General Consultation',
+      clinical_notes || '',
+      diagnosis || '',
+      now,
+      now,
+      now
+    );
+
+    if (linkedAppointment) {
+      db.prepare(
+        `UPDATE appointments SET status = 'completed', updated_at = ? WHERE id = ?`
+      ).run(now, linkedAppointment.id);
+    }
+
+    try {
+      db.prepare(
+        `INSERT INTO audit_logs (id, actor_user_id, actor_role, action, entity_type, entity_id, hospital_id, metadata_json, created_at)
+         VALUES (?, ?, 'doctor', 'CONSULTATION_STARTED', 'consultation', ?, ?, ?, ?)`
+      ).run(
+        crypto.randomUUID(),
+        req.user.id,
+        consultationId,
+        hospital_id,
+        linkedAppointment ? JSON.stringify({ appointment_id: linkedAppointment.id }) : '{}',
+        now
+      );
+    } catch (_) { }
+  })();
 
   const created = db.prepare(
     `SELECT c.*, p.full_name AS patient_name, p.patient_code, p.allergies_json, p.chronic_conditions_json
@@ -236,11 +328,12 @@ router.get('/:id', requireAuth, (req, res) => {
  * Updates consultation notes / speech transcript text.
  */
 router.patch('/:id/transcript', requireAuth, requireVerifiedDoctor, (req, res) => {
-  const { transcript_text, diagnosis, chief_complaint } = req.body ?? {};
+  const body = req.body ?? {};
+  const { transcript_text, diagnosis, chief_complaint, clinical_notes } = body;
   const { db } = req.app.locals;
 
   const consultation = db.prepare(
-    'SELECT id, doctor_id, status FROM consultations WHERE id = ?'
+    'SELECT id, doctor_id, hospital_id, status FROM consultations WHERE id = ?'
   ).get(req.params.id);
 
   if (!consultation) {
@@ -251,15 +344,53 @@ router.patch('/:id/transcript', requireAuth, requireVerifiedDoctor, (req, res) =
     return res.status(403).json({ error: 'Only the consulting doctor can update this consultation' });
   }
 
+  if (!checkDoctorHospitalAffiliation(db, req.doctorProfile.id, consultation.hospital_id)) {
+    return res.status(403).json({ error: 'Doctor has no active affiliation at this hospital' });
+  }
+
+  if (consultation.status === 'completed') {
+    return res.status(409).json({ error: 'Completed consultations are locked and transcript cannot be modified' });
+  }
+  if (consultation.status !== 'in_progress') {
+    return res.status(409).json({ error: `Consultations with status '${consultation.status}' cannot be modified` });
+  }
+  if (clinical_notes !== undefined && typeof clinical_notes !== 'string') {
+    return res.status(400).json({ error: 'clinical_notes must be a string' });
+  }
+  if (clinical_notes !== undefined && clinical_notes.length > 20000) {
+    return res.status(400).json({ error: 'clinical_notes must be 20,000 characters or fewer' });
+  }
+  for (const [field, value] of [['diagnosis', diagnosis], ['chief_complaint', chief_complaint]]) {
+    if (value !== undefined && (typeof value !== 'string' || value.length > 1000)) {
+      return res.status(400).json({ error: `${field} must be a string of 1,000 characters or fewer` });
+    }
+  }
+  if (body.reported_allergies !== undefined && (
+    !Array.isArray(body.reported_allergies) ||
+    body.reported_allergies.length > 30 ||
+    body.reported_allergies.some((allergy) => typeof allergy !== 'string' || allergy.length > 200)
+  )) {
+    return res.status(400).json({ error: 'reported_allergies must be an array of at most 30 strings of 200 characters or fewer' });
+  }
+
   const now = new Date().toISOString();
   db.prepare(
     `UPDATE consultations
-     SET clinical_notes = COALESCE(?, clinical_notes),
+     SET clinical_notes = COALESCE(?, ?, clinical_notes),
          diagnosis = COALESCE(?, diagnosis),
          chief_complaint = COALESCE(?, chief_complaint),
+         reported_allergies_json = COALESCE(?, reported_allergies_json),
          updated_at = ?
      WHERE id = ?`
-  ).run(transcript_text, diagnosis, chief_complaint, now, req.params.id);
+  ).run(
+    clinical_notes ?? null,
+    transcript_text ?? null,
+    diagnosis ?? null,
+    chief_complaint ?? null,
+    body.reported_allergies === undefined ? null : JSON.stringify(body.reported_allergies),
+    now,
+    req.params.id
+  );
 
   return res.json({ message: 'Transcript and consultation notes updated' });
 });

@@ -5,8 +5,8 @@ import { createApp } from '../server.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-async function startServer() {
-  const { app, db, config } = await createApp({ DB_PATH: ':memory:', DEMO_MODE: 'true' });
+async function startServer(overrides = {}) {
+  const { app, db, config } = await createApp({ DB_PATH: ':memory:', DEMO_MODE: 'true', GEMINI_API_KEY:'', ...overrides });
   const server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, resolve));
   const { port } = server.address();
@@ -35,6 +35,141 @@ function extractCookie(setCookieHeader) {
   const match = setCookieHeader.match(/mediscribe_token=([^;]+)/);
   return match ? `mediscribe_token=${match[1]}` : '';
 }
+
+test('authenticated dictation regressions through consultation, catalog, intent and provider reconciliation', async t => {
+  let calls = 0;
+  let response;
+  const {server, db, baseUrl} = await startServer({
+    MEDICINE_CATALOG_AUTO_INIT:true,
+    GEMINI_API_KEY:'mock',
+    GEMINI_FETCH_IMPL: async () => { calls++; return response(); }
+  });
+  t.after(() => stopServer(server,db));
+  const login = await apiFetch(baseUrl+'/api/auth/login',{method:'POST',
+    body:{email:'dr.ananya@demo.mediscribe.local',password:'DemoPass@2026'}});
+  const cookie = extractCookie(login.setCookie);
+  const post = async (url,body) => apiFetch(baseUrl+'/api/'+url,{method:'POST',body,cookie});
+  const patient = {hospital_id:'00000000-0000-4000-8000-000000000401',patient_id:'00000000-0000-4000-8000-000000000602'};
+  let id = (await post('consultations',patient)).json.consultation.id;
+  async function analyze(transcript, consent=false) {
+    const callsBeforeExtraction = calls;
+    const body = {...patient,consultation_id:id,transcript,synthetic_context_consent:consent};
+    const res = await post('prescriptions/extract',body);
+    assert.equal(res.status,200);
+    let draft = res.json.clinicalExtraction;
+    if (consent) {
+      assert.equal(draft.context.status,'pending');
+      assert.equal(calls,callsBeforeExtraction,'local extraction must not wait for or invoke Gemini');
+      const context = await post('prescriptions/extract/context',body);
+      assert.equal(context.status,200);
+      draft = context.json.clinicalExtraction;
+    }
+    assert.equal(draft.originalTranscript,transcript);
+    assert.equal(draft.requiresClinicianReview,true);
+    for (const m of draft.medicines) {
+      assert.equal(m.reviewStatus,'proposed');
+      for (const e of [...m.evidence,...Object.values(m.fields).flatMap(f=>f.evidence)]) {
+        assert.equal(transcript.slice(e.start,e.end),e.text);
+      }
+    }
+    return draft;
+  }
+  const active = draft => draft.medicines.filter(m=>m.activePrescriptionCandidate);
+  const cases = [
+    "patient को fever और headache है। Paracetamol 500 mg सुबह और शाम खाने के बाद 3 दिन तक पानी ज्यादा पीनी है।",
+    "patientಗೆ ಜ್ವರ ಮತ್ತು ತಲೆನೋವು ಇದೆ. Paracetamol 500 mg ಬೆಳಿಗ್ಗೆ ಮತ್ತು ಸಂಜೆ ಊಟ ಆದಮೇಲೆ 3 ದಿನ.",
+    "For 5 days after dinner, one tablet of Cetirizine 10 mg; patient complains of sneezing, known allergies. Sulfas drugs.",
+    "Patient has a headache, paracetamol 650 mg, sorry, make that 500 mg, twice daily for three days.",
+    "Patient complains of fever and headache. Paracetamol 500 milligrams twice daily for three days after food. Advise rest and hydration.",
+    "Patient complaints of headache, prescribe paracetamol.",
+  ];
+  const expected = [
+    ['500 mg','','Twice daily','3 days','After food'],
+    ['500 mg','','Twice daily','3 days','After food'],
+    ['10 mg','1 tablet','','5 days','After dinner'],
+    ['500 mg','','Twice daily','3 days',''],
+    ['500 mg','','Twice daily','3 days','After food'],
+    ['','','','','']
+  ];
+  for (const [i,transcript] of cases.entries()) {
+    const draft = await analyze(transcript);
+    const rows = active(draft);
+    assert.equal(rows.length,1,transcript);
+    const [row] = rows;
+    assert.equal(row.resolution.status,'matched');
+    assert.deepEqual(['strength','dosage','frequency','duration','instructions'].map(f=>row.fields[f].value),expected[i]);
+    assert.equal(draft.fields.chief_complaint.value,['fever और headache','ಜ್ವರ ಮತ್ತು ತಲೆನೋವು','sneezing','a headache','fever and headache','headache'][i]);
+    if (i===0) assert.equal(draft.fields.general_advice.value,'पानी ज्यादा पीनी है');
+    if (i===2) assert.equal(draft.reportedAllergies[0].value,'Sulfas drugs');
+    if (i===3) {
+      assert.equal(row.fields.strength.status,'corrected');
+      assert.equal(row.fields.strength.correctionHistory[0].evidence.text,'650 mg');
+      assert.match(row.fields.strength.correctionEvidence.text,/make that/);
+    }
+    if (i===4) assert.equal(draft.fields.general_advice.value,'rest and hydration');
+  }
+  const multiple = active(await analyze('Cetirizine 10 mg once daily for 4 days after dinner. Paracetamol 500 mg subah aur sham 2 dina ootada nantara.'));
+  assert.deepEqual(multiple.map(m=>m.fields.duration.value),['4 days','2 days']);
+  const joined = active(await analyze('Cetirizine 10 mg, once daily for three days and paracetamol 500 mg twice daily for five days.'));
+  assert.deepEqual(joined.map(m=>[m.fields.duration.value,m.fields.frequency.value]),[['3 days','Once daily'],['5 days','Twice daily']]);
+  const paired = active(await analyze('Paracetamol 500 mg morning and evening and cetirizine 10 mg once daily for three days.'));
+  assert.deepEqual(paired.map(m=>m.fields.frequency.value),['Twice daily','Once daily']);
+  const history = active(await analyze('Was taking paracetamol 500 mg twice daily, now start cetirizine 10 mg once daily.'));
+  assert.deepEqual(history.map(m=>m.originalName),['cetirizine']);
+  const contextual = await analyze('Patient ko fever hai. Paracetamol paanch sau mg subah aur sham teen din khane ke bad. Clinical notes: speech clear.');
+  assert.equal(active(contextual)[0].fields.strength.value,'500 mg');
+  assert.equal(contextual.fields.clinical_notes.value,'speech clear');
+  const unrelated = active(await analyze('Patient reports fever for four days. Paracetamol 500 mg twice daily. Follow up in seven days.'));
+  assert.equal(unrelated[0].fields.duration.value,'');
+  const conflict = active(await analyze('Paracetamol 500 mg or 650 mg twice daily for 4 days.'))[0];
+  assert.equal(conflict.fields.strength.status,'conflicting');
+  assert.equal(conflict.fields.strength.value,'');
+  for (const msg of ['Paracetamol 500 mg.', 'Allergy to Cetirizine 10 mg daily.',
+    'Patient asked about Cetirizine 10 mg twice daily.', 'I am on Paracetamol 500 mg daily.',
+    'History: Cetirizine 10 mg twice daily.', 'Patient reports a history of taking Metformin 500 mg twice daily.',
+    'Cetirizine 10 mg. Patient has a cold. For three days.',
+    'No paracetamol 500 mg twice daily.', 'Previously took Cetirizine 10 mg once daily.',
+    'Patient is taking paracetamol 500 mg twice daily.', 'Stop Cetirizine 10 mg daily.',
+    'पहले Paracetamol 500 mg सुबह और शाम लेते थे।', 'ಹಿಂದೆ Paracetamol 500 mg ಬೆಳಿಗ್ಗೆ ಮತ್ತು ಸಂಜೆ ತೆಗೆದುಕೊಳ್ಳುತ್ತಿದ್ದ.',
+    'Avoid paracetamol 500 mg for 2 days.', 'Patient has fever for 5 days. Paracetamol 500 mg.']) {
+    assert.equal(active(await analyze(msg)).length,0,msg);
+  }
+  assert.equal(calls,0);
+  const mockQuote = (field,quote) => () => Response.json({candidates:[{finishReason:'STOP',content:{
+    parts:[{text:JSON.stringify([{field,quote}])}]}}]});
+  response=mockQuote('prescribed_medicine','Cetirizine 10 mg once daily');
+const positive = 'Cetirizine 10 mg once daily.';
+const pending = await analyze('Cetirizine 10 mg once daily.');
+assert.equal(pending.context.status, 'local');
+assert.equal(calls,0);
+const assisted = await analyze(positive,true);
+assert.equal(active(assisted)[0].intentSource,'context_and_directions');
+
+response=mockQuote('current_medicine','Cetirizine 10 mg once daily');
+const currentMedication = await analyze(positive,true);
+assert.equal(active(currentMedication)[0].intentSource,'directions');
+assert.equal(active(currentMedication)[0].requiresClinicianConfirmation,true);
+  assert.equal(active(await analyze('Previously took '+positive,true)).length,0);
+  response=mockQuote('historical_medicine','Cetirizine 10 mg once daily');
+  assert.equal(active(await analyze(positive,true)).length,0);
+  for (const [reason,fn] of [
+    ['quota',()=>new Response('',{status:429})],
+    ['timeout',()=>{throw new DOMException('Timeout','TimeoutError');}],
+    ['invalid_response',()=>Response.json({})],
+    ['unverified_quote',mockQuote('current_medicine','fabricated value')]
+  ]) {
+    response=fn;
+    const fallback=await analyze(positive,true);
+    assert.equal(fallback.context.reason,reason);
+    assert.equal(active(fallback).length,1);
+  }
+  const previousCalls=calls;
+  id=(await post('consultations',patient)).json.consultation.id;
+  const repeated=await analyze(cases[0]);
+  assert.equal(calls,previousCalls);
+  assert.equal(repeated.context.status,'local');
+  assert.equal(active(repeated).length,1);
+});
 
 // ── Phase 3 Tests ────────────────────────────────────────────────────────────
 
@@ -447,6 +582,355 @@ test('Phase 3 Regression: Extraction review placeholders, incomplete draft persi
     const unauthorizedGet = await apiFetch(`${baseUrl}/api/prescriptions/${rxId}`, { cookie: patientCookie });
     // rx belongs to Lakshmi Devi, so Aarav must be blocked (403)
     assert.equal(unauthorizedGet.status, 403, 'Patient cannot access another patient/doctor prescription');
+  } finally {
+    await stopServer(server, db);
+  }
+});
+
+test('Phase 3B: Extraction proposals, evidence, consultation notes, and review guards persist', async () => {
+  const { server, db, baseUrl } = await startServer();
+  try {
+    const unauthorized = await apiFetch(`${baseUrl}/api/prescriptions/extract`, {
+      method: 'POST',
+      body: { transcript: 'Prescribe qelvetracin.', patient_id: 'any', hospital_id: 'any' }
+    });
+    assert.equal(unauthorized.status, 401);
+
+    const login = await apiFetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      body: { email: 'dr.ananya@demo.mediscribe.local', password: 'DemoPass@2026' }
+    });
+    assert.equal(login.status, 200);
+    const cookie = extractCookie(login.setCookie);
+    const hospitalId = '00000000-0000-4000-8000-000000000401';
+    const patientId = '00000000-0000-4000-8000-000000000602';
+
+    const consultationResponse = await apiFetch(`${baseUrl}/api/consultations`, {
+      method: 'POST',
+      body: { hospital_id: hospitalId, patient_id: patientId, chief_complaint: 'Synthetic symptom review' },
+      cookie
+    });
+    assert.equal(consultationResponse.status, 201);
+    const consultationId = consultationResponse.json.consultation.id;
+    db.prepare('UPDATE consultations SET started_at = ? WHERE id = ?')
+      .run('2026-12-10T18:45:00.000Z', consultationId);
+    db.prepare('UPDATE patient_profiles SET allergies_json = ? WHERE id = ?')
+      .run(JSON.stringify(['penicillin']), patientId);
+
+    const transcript = 'Patient reports allergy to synthetic dye. General advice is drink water and rest. Prescribe qelvetracin 1 tablet twice daily for 3 days. Come back after five days.';
+    const extraction = await apiFetch(`${baseUrl}/api/prescriptions/extract`, {
+      method: 'POST',
+      body: { transcript, hospital_id: hospitalId, patient_id: patientId, consultation_id: consultationId },
+      cookie
+    });
+    assert.equal(extraction.status, 200);
+    assert.equal(extraction.json.clinicalExtraction.originalTranscript, transcript);
+    assert.equal(extraction.json.clinicalExtraction.medicines[0].resolution.status, 'unknown');
+    assert.deepEqual(extraction.json.clinicalExtraction.medicines.map((item) => item.originalName), ['qelvetracin']);
+    assert.equal(extraction.json.clinicalExtraction.fields.follow_up_date.value, '2026-12-15');
+    assert.equal(extraction.json.clinicalExtraction.reportedAllergies[0].value, 'synthetic dye');
+    assert.ok(extraction.json.clinicalExtraction.issues.some((issue) => issue.code === 'reported_allergy_requires_review'));
+
+    const mismatchContext = await apiFetch(`${baseUrl}/api/prescriptions/extract`, {
+      method: 'POST',
+      body: {
+        transcript,
+        hospital_id: hospitalId,
+        patient_id: '00000000-0000-4000-8000-000000000601',
+        consultation_id: consultationId
+      },
+      cookie
+    });
+    assert.equal(mismatchContext.status, 403);
+
+    const contextWithoutConsent = await apiFetch(`${baseUrl}/api/prescriptions/extract/context`, {
+      method: 'POST',
+      body: {
+        transcript,
+        hospital_id: hospitalId,
+        patient_id: patientId,
+        consultation_id: consultationId,
+        synthetic_context_consent: false
+      },
+      cookie
+    });
+    assert.equal(contextWithoutConsent.status, 403);
+
+    const mismatchedContextAnalysis = await apiFetch(`${baseUrl}/api/prescriptions/extract/context`, {
+      method: 'POST',
+      body: {
+        transcript,
+        hospital_id: hospitalId,
+        patient_id: '00000000-0000-4000-8000-000000000601',
+        consultation_id: consultationId,
+        synthetic_context_consent: true
+      },
+      cookie
+    });
+    assert.equal(mismatchedContextAnalysis.status, 403);
+
+    const consultationPatch = await apiFetch(`${baseUrl}/api/consultations/${consultationId}/transcript`, {
+      method: 'PATCH',
+      body: {
+        clinical_notes: 'Synthetic note, clinician reviewed.',
+        reported_allergies: ['Reported: synthetic-dye allergy']
+      },
+      cookie
+    });
+    assert.equal(consultationPatch.status, 200);
+    const storedConsultation = db.prepare(
+      'SELECT clinical_notes, reported_allergies_json FROM consultations WHERE id = ?'
+    ).get(consultationId);
+    assert.equal(storedConsultation.clinical_notes, 'Synthetic note, clinician reviewed.');
+    assert.deepEqual(JSON.parse(storedConsultation.reported_allergies_json), ['Reported: synthetic-dye allergy']);
+    const storedPatient = db.prepare('SELECT allergies_json FROM patient_profiles WHERE id = ?').get(patientId);
+    assert.deepEqual(JSON.parse(storedPatient.allergies_json), ['penicillin']);
+
+    const clinicalExtraction = extraction.json.clinicalExtraction;
+    const draft = await apiFetch(`${baseUrl}/api/prescriptions`, {
+      method: 'POST',
+      body: {
+        consultation_id: consultationId,
+        hospital_id: hospitalId,
+        patient_id: patientId,
+        transcript_text: transcript,
+        clinical_extraction: clinicalExtraction,
+        extraction_review: {
+          status: 'reviewed',
+          unresolvedIssues: [],
+          resolvedIssues: [],
+          identityMismatchAcknowledged: false
+        },
+        items: [{
+          medicine_id: null,
+          medicine_name: 'qelvetracin',
+          strength: '',
+          dosage: '1 tablet',
+          frequency: 'Twice daily',
+          duration: '3 days',
+          instructions: '',
+          review_status: 'proposed',
+          extraction_evidence: {
+            source: 'clinical-extractor',
+            sourceMedicineKey: clinicalExtraction.medicines[0].key,
+            sourceTranscript: transcript,
+            originalName: 'qelvetracin',
+            originalEvidence: clinicalExtraction.medicines[0].evidence,
+            extractionKey: `${clinicalExtraction.medicines[0].key}:original`,
+            originalNameAccepted: false,
+            selectedCandidate: {
+              terminologyId: 'forged-catalog-id',
+              sourceRecordId: 'forged-record-id',
+              canonicalName: 'Unrelated medicine',
+              matchingMethod: 'exact'
+            },
+            unresolvedIssues: [],
+            reviewConfirmed: false
+          }
+        }]
+      },
+      cookie
+    });
+    assert.equal(draft.status, 201);
+    const prescriptionId = draft.json.prescription.id;
+    assert.equal(draft.json.items[0].medicine_id, null);
+    assert.equal(draft.json.items[0].review_status, 'proposed');
+
+    const staleTranscriptUpdate = await apiFetch(`${baseUrl}/api/prescriptions/${prescriptionId}`, {
+      method: 'PUT',
+      body: { transcript_text: `${transcript} Patient denies allergy.` },
+      cookie
+    });
+    assert.equal(staleTranscriptUpdate.status, 409);
+
+    const blockedApproval = await apiFetch(`${baseUrl}/api/prescriptions/${prescriptionId}/approve`, {
+      method: 'POST',
+      body: { doctor_verified: true },
+      cookie
+    });
+    assert.equal(blockedApproval.status, 400);
+    assert.equal(blockedApproval.json.requiresExtractionReview, true);
+
+    const reviewedDraft = await apiFetch(`${baseUrl}/api/prescriptions/${prescriptionId}`, {
+      method: 'PUT',
+      body: {
+        extraction_review: {
+          status: 'reviewed',
+          unresolvedIssues: [],
+          resolvedIssues: ['clinical_extraction_issues', 'reported_allergy_0'],
+          identityMismatchAcknowledged: false
+        },
+        clinical_extraction: clinicalExtraction,
+        items: [{
+          medicine_id: null,
+          medicine_name: 'qelvetracin',
+          strength: '',
+          dosage: '1 tablet',
+          frequency: 'Twice daily',
+          duration: '3 days',
+          instructions: '',
+          review_status: 'confirmed',
+          extraction_evidence: {
+            source: 'clinical-extractor',
+            sourceMedicineKey: clinicalExtraction.medicines[0].key,
+            sourceTranscript: transcript,
+            originalName: 'qelvetracin',
+            originalEvidence: clinicalExtraction.medicines[0].evidence,
+            extractionKey: `${clinicalExtraction.medicines[0].key}:original`,
+            originalNameAccepted: false,
+            selectedCandidate: {
+              terminologyId: 'forged-catalog-id',
+              sourceRecordId: 'forged-record-id',
+              canonicalName: 'Unrelated medicine',
+              matchingMethod: 'exact'
+            },
+            unresolvedIssues: [],
+            reviewConfirmed: true
+          }
+        }]
+      },
+      cookie
+    });
+    assert.equal(reviewedDraft.status, 200);
+    const storedExtraction = JSON.parse(reviewedDraft.json.prescription.clinical_extraction_json);
+    assert.equal(storedExtraction.originalTranscript, transcript);
+
+    const forgedSelectionApproval = await apiFetch(`${baseUrl}/api/prescriptions/${prescriptionId}/approve`, {
+      method: 'POST',
+      body: { doctor_verified: true, review_confirmation: true },
+      cookie
+    });
+    assert.equal(forgedSelectionApproval.status, 400);
+    assert.ok(forgedSelectionApproval.json.unresolvedIssues.includes('medicine_candidate_mismatch'));
+
+    const acceptedOriginal = await apiFetch(`${baseUrl}/api/prescriptions/${prescriptionId}`, {
+      method: 'PUT',
+      body: {
+        extraction_review: {
+          status: 'reviewed',
+          unresolvedIssues: [],
+          resolvedIssues: ['clinical_extraction_issues', 'reported_allergy_0'],
+          identityMismatchAcknowledged: false
+        },
+        clinical_extraction: clinicalExtraction,
+        items: [{
+          medicine_id: null,
+          medicine_name: 'qelvetracin',
+          strength: '',
+          dosage: '1 tablet',
+          frequency: 'Twice daily',
+          duration: '3 days',
+          instructions: '',
+          review_status: 'proposed',
+          extraction_evidence: {
+            source: 'clinical-extractor',
+            sourceMedicineKey: clinicalExtraction.medicines[0].key,
+            sourceTranscript: transcript,
+            originalName: 'qelvetracin',
+            originalEvidence: clinicalExtraction.medicines[0].evidence,
+            extractionKey: `${clinicalExtraction.medicines[0].key}:original`,
+            originalNameAccepted: true,
+            unresolvedIssues: [],
+            reviewConfirmed: false
+          }
+        }]
+      },
+      cookie
+    });
+    assert.equal(acceptedOriginal.status, 200);
+
+    const confirmed = await apiFetch(`${baseUrl}/api/prescriptions/${prescriptionId}/approve`, {
+      method: 'POST',
+      body: { doctor_verified: true, review_confirmation: true },
+      cookie
+    });
+    assert.equal(confirmed.status, 200);
+    assert.equal(confirmed.json.items[0].review_status, 'confirmed');
+  } finally {
+    await stopServer(server, db);
+  }
+});
+
+test('clean automatic draft still requires an explicit clinician approval confirmation', async () => {
+  const { server, db, baseUrl } = await startServer();
+  try {
+    const login = await apiFetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      body: { email: 'dr.ananya@demo.mediscribe.local', password: 'DemoPass@2026' }
+    });
+    const cookie = extractCookie(login.setCookie);
+    const hospitalId = '00000000-0000-4000-8000-000000000401';
+    const patientId = '00000000-0000-4000-8000-000000000602';
+    const consultation = await apiFetch(`${baseUrl}/api/consultations`, {
+      method: 'POST',
+      body: { hospital_id: hospitalId, patient_id: patientId, chief_complaint: 'Synthetic review' },
+      cookie
+    });
+    assert.equal(consultation.status, 201);
+
+    const transcript = 'Prescribe Dolo 650 650 mg 1 tablet twice daily for 3 days after food.';
+    const extraction = await apiFetch(`${baseUrl}/api/prescriptions/extract`, {
+      method: 'POST',
+      body: {
+        transcript,
+        hospital_id: hospitalId,
+        patient_id: patientId,
+        consultation_id: consultation.json.consultation.id
+      },
+      cookie
+    });
+    assert.equal(extraction.status, 200);
+    assert.equal(extraction.json.clinicalExtraction.issues.length, 0);
+    const source = extraction.json.clinicalExtraction.medicines[0];
+    const draft = await apiFetch(`${baseUrl}/api/prescriptions`, {
+      method: 'POST',
+      body: {
+        consultation_id: consultation.json.consultation.id,
+        hospital_id: hospitalId,
+        patient_id: patientId,
+        transcript_text: transcript,
+        clinical_extraction: extraction.json.clinicalExtraction,
+        extraction_review: {
+          status: 'needs_review',
+          unresolvedIssues: [],
+          resolvedIssues: [],
+          identityMismatchAcknowledged: false
+        },
+        items: [{
+          ...extraction.json.extractedItems[0],
+          review_status: 'proposed',
+          extraction_evidence: {
+            source: 'clinical-extractor',
+            sourceMedicineKey: source.key,
+            sourceTranscript: transcript,
+            originalName: source.originalName,
+            originalEvidence: source.evidence,
+            unresolvedIssues: []
+          }
+        }]
+      },
+      cookie
+    });
+    assert.equal(draft.status, 201);
+
+    const missingConfirmation = await apiFetch(
+      `${baseUrl}/api/prescriptions/${draft.json.prescription.id}/approve`,
+      { method: 'POST', body: { doctor_verified: true }, cookie }
+    );
+    assert.equal(missingConfirmation.status, 400);
+    assert.equal(missingConfirmation.json.requiresExtractionReview, true);
+
+    const approved = await apiFetch(
+      `${baseUrl}/api/prescriptions/${draft.json.prescription.id}/approve`,
+      {
+        method: 'POST',
+        body: { doctor_verified: true, review_confirmation: true },
+        cookie
+      }
+    );
+    assert.equal(approved.status, 200);
+    assert.equal(approved.json.prescription.status, 'approved');
+    assert.equal(approved.json.items[0].review_status, 'confirmed');
   } finally {
     await stopServer(server, db);
   }

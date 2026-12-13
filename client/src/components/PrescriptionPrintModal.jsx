@@ -1,5 +1,19 @@
 import React from 'react';
 
+function renderClinicalCell(value, { isApproved, required = true }) {
+  if (value && String(value).trim()) {
+    return value;
+  }
+  if (!isApproved) {
+    return (
+      <span className="inline-block rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[11px] font-semibold italic text-amber-800">
+        {required ? 'Missing (Required)' : 'Not specified'}
+      </span>
+    );
+  }
+  return <span className="text-slate-400">—</span>;
+}
+
 export default function PrescriptionPrintModal({ prescriptionData, onClose }) {
   if (!prescriptionData) return null;
 
@@ -41,16 +55,32 @@ export default function PrescriptionPrintModal({ prescriptionData, onClose }) {
         </div>
 
         {/* Prescription Paper Sheet */}
-        <div className="p-8 sm:p-12 text-slate-900 bg-white print:p-0 print:m-0" id="printable-prescription">
+        <div className="relative overflow-hidden p-8 sm:p-12 text-slate-900 bg-white print:p-0 print:m-0" id="printable-prescription">
+          {!isApproved && (
+            <>
+              <div
+                aria-hidden="true"
+                className="print-draft-watermark pointer-events-none absolute inset-0 z-10 flex items-center justify-center select-none"
+              >
+                <div className="-rotate-[30deg] border-4 border-amber-700/25 px-8 py-4 text-center text-3xl sm:text-5xl font-black uppercase tracking-widest text-amber-700/25">
+                  DRAFT — NOT APPROVED
+                </div>
+              </div>
+              <div className="relative z-20 mb-4 rounded-lg border-2 border-amber-600 bg-amber-50 px-4 py-2 text-center text-xs font-extrabold uppercase tracking-wider text-amber-900">
+                DRAFT — NOT APPROVED · FOR CLINICIAN REVIEW ONLY
+              </div>
+            </>
+          )}
+
           {/* Header */}
-          <div className="border-b-2 border-slate-900 pb-4">
+          <div className="relative z-20 border-b-2 border-slate-900 pb-4">
             <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
               <div>
                 <h1 className="text-2xl font-bold tracking-tight text-slate-950 uppercase">
-                  {hospital?.name || 'Healthcare Clinic'}
+                  {hospital?.name || 'Hospital Not Specified'}
                 </h1>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  {hospital?.address || ''}, {hospital?.city || ''}, {hospital?.state || ''}
+                  {[hospital?.address, hospital?.city, hospital?.state].filter(Boolean).join(', ') || 'Address not specified'}
                 </p>
                 <p className="text-xs text-slate-500 font-mono mt-0.5">
                   Reg No: {hospital?.registration_number || 'N/A'} {hospital?.phone ? `· Tel: ${hospital.phone}` : ''}
@@ -58,8 +88,10 @@ export default function PrescriptionPrintModal({ prescriptionData, onClose }) {
               </div>
 
               <div className="text-right sm:border-l sm:border-slate-200 sm:pl-4">
-                <div className="text-lg font-bold text-slate-900">{doctor?.full_name || 'Dr. Medical Officer'}</div>
-                <div className="text-xs text-slate-600">{doctor?.qualification || 'MBBS'} · {doctor?.specialization || 'General Medicine'}</div>
+                <div className="text-lg font-bold text-slate-900">{doctor?.full_name || 'Clinician Not Specified'}</div>
+                <div className="text-xs text-slate-600">
+                  {[doctor?.qualification, doctor?.specialization].filter(Boolean).join(' · ') || 'Credentials not specified'}
+                </div>
                 <div className="text-xs font-mono text-slate-500">Council Reg: {doctor?.medical_reg_number || 'N/A'}</div>
               </div>
             </div>
@@ -122,13 +154,31 @@ export default function PrescriptionPrintModal({ prescriptionData, onClose }) {
                     <tr key={item.id || idx}>
                       <td className="py-2.5 px-3 font-mono text-slate-500">{idx + 1}</td>
                       <td className="py-2.5 px-3">
-                        <strong className="text-slate-950 font-semibold">{item.medicine_name}</strong>
-                        {item.strength && <span className="ml-1.5 text-slate-600">({item.strength})</span>}
+                        <strong className="text-slate-950 font-semibold">
+                          {item.medicine_name?.trim() || (
+                            !isApproved
+                              ? <span className="text-amber-800 italic">Missing (Required)</span>
+                              : <span className="text-slate-400">—</span>
+                          )}
+                        </strong>
+                        {item.strength?.trim() ? (
+                          <span className="ml-1.5 text-slate-600">({item.strength})</span>
+                        ) : !isApproved ? (
+                          <span className="ml-1.5 text-[11px] italic text-amber-700">(Strength not specified)</span>
+                        ) : null}
                       </td>
-                      <td className="py-2.5 px-3 text-slate-700">{item.dosage || '1 tablet'}</td>
-                      <td className="py-2.5 px-3 font-medium text-slate-900">{item.frequency || 'Once daily'}</td>
-                      <td className="py-2.5 px-3 text-slate-700">{item.duration || '5 days'}</td>
-                      <td className="py-2.5 px-3 text-slate-700 italic">{item.instructions || 'After food'}</td>
+                      <td className="py-2.5 px-3 text-slate-700">
+                        {renderClinicalCell(item.dosage, { isApproved, required: true })}
+                      </td>
+                      <td className="py-2.5 px-3 font-medium text-slate-900">
+                        {renderClinicalCell(item.frequency, { isApproved, required: true })}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-700">
+                        {renderClinicalCell(item.duration, { isApproved, required: true })}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-700 italic">
+                        {renderClinicalCell(item.instructions, { isApproved, required: false })}
+                      </td>
                     </tr>
                   ))
                 )}
