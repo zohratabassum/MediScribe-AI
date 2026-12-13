@@ -506,6 +506,14 @@ test('Phase 1 Hardening: Missing prescription fields and advice stay empty inste
         consultation_id: consultRes.json.consultation.id,
         hospital_id: BCC_HOSPITAL_ID,
         patient_id: LAKSHMI_PATIENT_ID,
+        transcript_text: 'Paracetamol 650 mg.',
+        clinical_extraction: extractRes.json.clinicalExtraction,
+        extraction_review: {
+          status: 'needs_review',
+          unresolvedIssues: [],
+          resolvedIssues: [],
+          identityMismatchAcknowledged: false
+        },
         items: [item]
       },
       cookie

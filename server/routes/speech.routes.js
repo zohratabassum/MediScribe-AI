@@ -1,8 +1,11 @@
 import express, { Router } from 'express';
 import { requireAuth, requireVerifiedDoctor, checkDoctorHospitalAffiliation } from '../middleware/auth.js';
+import { defaultWakeWordSpotter, pcmBufferToFloat32 } from '../services/wakeWordSpotter.js';
 
 const router = Router();
 const MAX_AUDIO_BYTES = 8 * 1024 * 1024;
+const MAX_KWS_CHUNK_BYTES = 256 * 1024;
+const pcmParser = express.raw({ type: 'application/octet-stream', limit: MAX_KWS_CHUNK_BYTES });
 const SUPPORTED_MIME_TYPES = new Set([
   'audio/webm',
   'audio/ogg',
@@ -37,6 +40,7 @@ router.get('/status', requireAuth, requireVerifiedDoctor, (req, res) => {
   return res.json({
     providers: {
       sarvam: {
+        enabled: req.app.locals.speechProviders.externalSpeechEnabled,
         configured: req.app.locals.speechProviders.sarvamConfigured,
         model: 'saaras:v4',
         endpointType: 'REST',
@@ -44,8 +48,11 @@ router.get('/status', requireAuth, requireVerifiedDoctor, (req, res) => {
         modes: ['transcribe', 'codemix', 'verbatim']
       },
       browser: {
+        enabled: req.app.locals.speechProviders.externalSpeechEnabled,
         serverManaged: false,
-        notice: 'Browser Web Speech availability and processing are determined by the browser.'
+        notice: req.app.locals.speechProviders.externalSpeechEnabled
+          ? 'Browser Web Speech availability and audio processing are determined by the browser.'
+          : 'External speech recognition is disabled by the application.'
       },
       manual: { available: true }
     }
@@ -67,6 +74,12 @@ router.post(
   parseAudio,
   async (req, res) => {
     const { db, speechProviders } = req.app.locals;
+    if (!speechProviders.externalSpeechEnabled) {
+      return res.status(503).json({
+        error: 'External speech processing is disabled; use manual or pasted transcript entry',
+        code: 'external_speech_disabled'
+      });
+    }
     const audio = req.body;
     if (!Buffer.isBuffer(audio) || audio.length === 0) {
       return res.status(400).json({ error: 'Audio data is required' });
@@ -149,5 +162,82 @@ router.post(
     }
   }
 );
+
+function getSpotter(req) {
+  return req.app.locals.wakeWordSpotter || defaultWakeWordSpotter;
+}
+
+router.get('/kws/status', requireAuth, requireVerifiedDoctor, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  return res.json(getSpotter(req).isAvailable());
+});
+
+router.post('/kws/session', requireAuth, requireVerifiedDoctor, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const mode = req.body?.mode || 'wake';
+    if (mode !== 'wake' && mode !== 'commands') {
+      return res.status(400).json({ error: 'Unsupported KWS session mode' });
+    }
+    const session = getSpotter(req).createSession(req.user.id, mode);
+    return res.status(201).json(session);
+  } catch (error) {
+    return res.status(503).json({
+      error: error.message || 'Local wake-word engine is unavailable',
+      code: 'kws_unavailable'
+    });
+  }
+});
+
+router.post(
+  '/kws/chunk',
+  requireAuth,
+  requireVerifiedDoctor,
+  (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    pcmParser(req, res, (error) => {
+      if (!error) return next();
+      if (error.type === 'entity.too.large') {
+        return res.status(413).json({ error: 'PCM chunk exceeds size limit' });
+      }
+      return res.status(400).json({ error: 'PCM chunk could not be read' });
+    });
+  },
+  (req, res) => {
+    const sessionId = getHeader(req, 'x-kws-session-id');
+    const format = getHeader(req, 'x-pcm-format') || 'int16';
+    const sampleRateRaw = Number(getHeader(req, 'x-sample-rate') || '16000');
+    const sampleRate = Number.isFinite(sampleRateRaw) && sampleRateRaw >= 8000 && sampleRateRaw <= 48000
+      ? Math.round(sampleRateRaw)
+      : 16000;
+
+    if (!sessionId || !Buffer.isBuffer(req.body)) {
+      return res.status(400).json({ error: 'KWS session id and PCM audio chunk are required' });
+    }
+    if (format !== 'int16' && format !== 'float32') {
+      return res.status(400).json({ error: 'Unsupported PCM format' });
+    }
+
+    try {
+      const samples = pcmBufferToFloat32(req.body, format);
+      const result = getSpotter(req).processAudioChunk(sessionId, req.user.id, samples, sampleRate);
+      if (!result) {
+        return res.status(404).json({ error: 'KWS session not found or expired' });
+      }
+      return res.json(result);
+    } catch (error) {
+      return res.status(503).json({
+        error: error.message || 'Local wake-word detection failed',
+        code: 'kws_error'
+      });
+    }
+  }
+);
+
+router.delete('/kws/session/:sessionId', requireAuth, requireVerifiedDoctor, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const closed = getSpotter(req).closeSession(req.params.sessionId, req.user.id);
+  return res.json({ closed });
+});
 
 export default router;

@@ -12,6 +12,7 @@ import prescriptionRoutes from './routes/prescriptions.routes.js';
 import patientRoutes from './routes/patients.routes.js';
 import medicineRoutes from './routes/medicines.routes.js';
 import speechRoutes from './routes/speech.routes.js';
+import hospitalRoutes from './routes/hospital.routes.js';
 import { createSarvamSpeechProvider } from './services/speech/sarvamSpeechProvider.js';
 import {
   createMedicineCatalogRuntime,
@@ -44,18 +45,20 @@ export async function createApp(customConfig = {}) {
   });
   await medicineCatalog.initialize();
   const sarvamSpeechProvider = createSarvamSpeechProvider({
-    apiKey: config.sarvamApiKey,
+    apiKey: config.externalSpeechEnabled ? config.sarvamApiKey : '',
     timeoutMs: config.sarvamSttTimeoutMs,
     fetchImpl: customConfig.SARVAM_FETCH_IMPL || globalThis.fetch
   });
 
   const app = express();
   app.locals.config = config;
+  app.locals.contextRequest = customConfig.GEMINI_FETCH_IMPL;
   app.locals.db = db;
   app.locals.medicineCatalog = medicineCatalog;
   app.locals.speechProviders = {
     sarvam: sarvamSpeechProvider,
-    sarvamConfigured: Boolean(config.sarvamApiKey)
+    sarvamConfigured: Boolean(config.externalSpeechEnabled && config.sarvamApiKey),
+    externalSpeechEnabled: config.externalSpeechEnabled
   };
 
   app.use(
@@ -73,6 +76,7 @@ export async function createApp(customConfig = {}) {
   app.use('/api/patients', patientRoutes);
   app.use('/api/medicines', medicineRoutes);
   app.use('/api/speech', speechRoutes);
+  app.use('/api/hospital', hospitalRoutes);
 
   // Healthcheck endpoint used by Docker and readiness tests
   app.get('/api/health', (req, res) => {
@@ -103,7 +107,9 @@ export async function createApp(customConfig = {}) {
       medicineCatalog: medicineCatalog.getPublicState(),
       notices: {
         voicePrivacy:
-          'Web Speech API audio may be processed by your browser provider. Sarvam audio is sent only after clinician consent. MediScribe AI does not persist raw audio recordings.',
+          config.externalSpeechEnabled
+            ? 'Browser speech may be processed by the browser vendor. Optional Sarvam audio is sent only after clinician consent. MediScribe AI does not persist raw audio recordings.'
+            : 'External speech recognition is disabled. Manual and pasted transcript entry remain available. MediScribe AI does not persist raw audio recordings.',
         doctorVerification:
           'Doctor verification in this prototype is manual demonstration verification by a hospital administrator, not an external medical council check.'
       }

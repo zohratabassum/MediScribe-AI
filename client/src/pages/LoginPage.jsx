@@ -1,13 +1,20 @@
 import { useState } from "react";
 import "./LoginPage.css";
+import AppearanceControl from "../components/AppearanceControl.jsx";
 
-function LoginPage({ onLoginSuccess }) {
+function LoginPage({ onLoginSuccess, appearance = "system", onAppearanceChange }) {
     const [selectedRoleKey, setSelectedRoleKey] = useState("doctor");
     const [email, setEmail] = useState("dr.ananya@demo.mediscribe.local");
     const [password, setPassword] = useState("DemoPass@2026");
     const [showPassword, setShowPassword] = useState(false);
     const [loading, setLoading] = useState(false);
     const [errorMessage, setErrorMessage] = useState("");
+    const [registerMode, setRegisterMode] = useState(false);
+    const [regFullName, setRegFullName] = useState("");
+    const [regPhone, setRegPhone] = useState("");
+    const [regDob, setRegDob] = useState("");
+    const [regGender, setRegGender] = useState("Female");
+    const [regClaimCode, setRegClaimCode] = useState("");
 
     const roles = [
         {
@@ -38,9 +45,51 @@ function LoginPage({ onLoginSuccess }) {
 
     function handleRoleSelection(roleObj) {
         setSelectedRoleKey(roleObj.key);
+        setRegisterMode(false);
         setEmail(roleObj.demoEmail);
         setPassword("DemoPass@2026");
         setErrorMessage("");
+    }
+
+    async function handlePatientRegister(e) {
+        e.preventDefault();
+        setErrorMessage("");
+        if (!regFullName.trim() || !email.trim() || password.length < 8) {
+            setErrorMessage("Full name, email, and a password of at least 8 characters are required.");
+            return;
+        }
+        if (!regClaimCode.trim() && (!regPhone.trim() || !regDob.trim() || !regGender.trim())) {
+            setErrorMessage("Enter phone, date of birth, and gender (or a walk-in claim code).");
+            return;
+        }
+        setLoading(true);
+        try {
+            const response = await fetch("/api/auth/register-patient", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                credentials: "include",
+                body: JSON.stringify({
+                    full_name: regFullName.trim(),
+                    email: email.trim().toLowerCase(),
+                    password,
+                    phone: regPhone.trim(),
+                    date_of_birth: regDob.trim(),
+                    gender: regGender.trim(),
+                    claim_code: regClaimCode.trim()
+                })
+            });
+            const data = await response.json();
+            if (!response.ok) {
+                setErrorMessage(data.error || "Registration failed.");
+                setLoading(false);
+                return;
+            }
+            if (onLoginSuccess) onLoginSuccess(data.user);
+        } catch {
+            setErrorMessage("Network error: Could not reach the registration server.");
+        } finally {
+            setLoading(false);
+        }
     }
 
     async function handleSubmit(e) {
@@ -118,6 +167,9 @@ function LoginPage({ onLoginSuccess }) {
     return (
         <main className="login-container">
             <section className="login-card">
+                <div className="flex justify-end mb-2">
+                    <AppearanceControl appearance={appearance} onChange={onAppearanceChange} compact />
+                </div>
                 <div className="brand-icon">✚</div>
 
                 <h1>MediScribe AI</h1>
@@ -152,27 +204,137 @@ function LoginPage({ onLoginSuccess }) {
                     ))}
                 </div>
 
-                {/* Login Form */}
-                <form className="login-form" onSubmit={handleSubmit}>
+                {/* Login / Patient Registration Form */}
+                <form className="login-form" onSubmit={registerMode && selectedRoleKey === "patient" ? handlePatientRegister : handleSubmit}>
                     <div className="form-header">
-                        <h3>Sign In as {currentRole.name}</h3>
-                        <button
-                            type="button"
-                            className="demo-pill-btn"
-                            onClick={() => {
-                                setEmail(currentRole.demoEmail);
-                                setPassword("DemoPass@2026");
-                                setErrorMessage("");
-                            }}
-                        >
-                            Fill Demo ({currentRole.demoLabel})
-                        </button>
+                        <h3>{registerMode && selectedRoleKey === "patient" ? "Register Patient Account" : `Sign In as ${currentRole.name}`}</h3>
+                        {selectedRoleKey === "patient" ? (
+                            <button
+                                type="button"
+                                className="demo-pill-btn"
+                                onClick={() => {
+                                    const next = !registerMode;
+                                    setRegisterMode(next);
+                                    setErrorMessage("");
+                                    if (next) {
+                                        setEmail("");
+                                        setPassword("");
+                                    } else {
+                                        setEmail(currentRole.demoEmail);
+                                        setPassword("DemoPass@2026");
+                                    }
+                                }}
+                            >
+                                {registerMode ? "Back to Sign In" : "Register New Patient"}
+                            </button>
+                        ) : (
+                            <button
+                                type="button"
+                                className="demo-pill-btn"
+                                onClick={() => {
+                                    setEmail(currentRole.demoEmail);
+                                    setPassword("DemoPass@2026");
+                                    setErrorMessage("");
+                                }}
+                            >
+                                Fill Demo ({currentRole.demoLabel})
+                            </button>
+                        )}
                     </div>
+
+                    {selectedRoleKey === "patient" && !registerMode && (
+                        <div style={{ marginBottom: "0.75rem", textAlign: "right" }}>
+                            <button
+                                type="button"
+                                className="demo-pill-btn"
+                                onClick={() => {
+                                    setEmail(currentRole.demoEmail);
+                                    setPassword("DemoPass@2026");
+                                    setErrorMessage("");
+                                }}
+                            >
+                                Fill Demo ({currentRole.demoLabel})
+                            </button>
+                        </div>
+                    )}
 
                     {errorMessage && (
                         <div className="error-banner" role="alert">
                             {errorMessage}
                         </div>
+                    )}
+
+                    {registerMode && selectedRoleKey === "patient" && (
+                        <>
+                            <div className="form-group">
+                                <label htmlFor="reg-fullname">Full Name</label>
+                                <input
+                                    id="reg-fullname"
+                                    type="text"
+                                    className="form-input"
+                                    placeholder="Synthetic patient full name"
+                                    value={regFullName}
+                                    onChange={(e) => setRegFullName(e.target.value)}
+                                    disabled={loading}
+                                    required
+                                />
+                            </div>
+                            <div className="form-group">
+                                <label htmlFor="reg-claim">Walk-in Claim Code (Optional)</label>
+                                <input
+                                    id="reg-claim"
+                                    type="text"
+                                    className="form-input"
+                                    placeholder="e.g. CLAIM1003 to claim walk-in record"
+                                    value={regClaimCode}
+                                    onChange={(e) => setRegClaimCode(e.target.value)}
+                                    disabled={loading}
+                                />
+                            </div>
+                            {!regClaimCode.trim() && (
+                                <>
+                                    <div className="form-group">
+                                        <label htmlFor="reg-phone">Phone</label>
+                                        <input
+                                            id="reg-phone"
+                                            type="text"
+                                            className="form-input"
+                                            placeholder="Synthetic phone number"
+                                            value={regPhone}
+                                            onChange={(e) => setRegPhone(e.target.value)}
+                                            disabled={loading}
+                                            required
+                                        />
+                                    </div>
+                                    <div className="form-group">
+                                        <label htmlFor="reg-dob">Date of Birth</label>
+                                        <input
+                                            id="reg-dob"
+                                            type="date"
+                                            className="form-input"
+                                            value={regDob}
+                                            onChange={(e) => setRegDob(e.target.value)}
+                                            disabled={loading}
+                                            required
+                                        />
+                                    </div>
+                                    <div className="form-group">
+                                        <label htmlFor="reg-gender">Gender</label>
+                                        <select
+                                            id="reg-gender"
+                                            className="form-input"
+                                            value={regGender}
+                                            onChange={(e) => setRegGender(e.target.value)}
+                                            disabled={loading}
+                                        >
+                                            <option value="Female">Female</option>
+                                            <option value="Male">Male</option>
+                                            <option value="Other">Other</option>
+                                        </select>
+                                    </div>
+                                </>
+                            )}
+                        </>
                     )}
 
                     <div className="form-group">
@@ -222,10 +384,12 @@ function LoginPage({ onLoginSuccess }) {
                     >
                         {loading ? (
                             <span className="button-loading">
-                                <span className="spinner"></span> Signing In...
+                                <span className="spinner"></span> {registerMode && selectedRoleKey === "patient" ? "Creating Account..." : "Signing In..."}
                             </span>
                         ) : (
-                            `Sign In to ${currentRole.name} Portal`
+                            registerMode && selectedRoleKey === "patient"
+                                ? "Create Patient Account"
+                                : `Sign In to ${currentRole.name} Portal`
                         )}
                     </button>
                 </form>

@@ -26,6 +26,7 @@ export function loadConfig(overrides = {}) {
   if (!Number.isInteger(sarvamSttTimeoutMs) || sarvamSttTimeoutMs < 1000 || sarvamSttTimeoutMs > 30000) {
     throw new Error('Configuration error: SARVAM_STT_TIMEOUT_MS must be an integer from 1000 to 30000.');
   }
+  const externalSpeechEnabled = resolveBool(env.EXTERNAL_SPEECH_ENABLED, true);
   const dbPath =
   env.DB_PATH === ':memory:'
     ? ':memory:'
@@ -53,10 +54,14 @@ export function loadConfig(overrides = {}) {
     port: Number.isNaN(port) ? 3000 : port,
     dbPath,
     sarvamApiKey: String(env.SARVAM_API_KEY || '').trim(),
+    geminiApiKey: demoMode ? String(env.GEMINI_API_KEY || '').trim() : '',
+    externalSpeechEnabled,
     sarvamSttTimeoutMs,
     jwtSecret,
     ephemeralSecret,
     cookieSecure: resolveBool(env.COOKIE_SECURE, false),
-    publicDir: path.join(PROJECT_ROOT, 'server', 'public')
+    publicDir: demoMode && resolveBool(env.LOCAL_FINALE, false)
+      ? path.join(PROJECT_ROOT, 'client', 'dist')
+      : path.join(PROJECT_ROOT, 'server', 'public')
   };
 }

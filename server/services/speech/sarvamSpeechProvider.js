@@ -71,6 +71,7 @@ export function createSarvamSpeechProvider({
     try {
       const response = await fetchImpl('https://api.sarvam.ai/speech-to-text', {
         method: 'POST',
+        redirect: 'error',
         headers: { 'api-subscription-key': String(apiKey).trim() },
         body,
         signal: timeoutController.signal

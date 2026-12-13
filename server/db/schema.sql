@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS doctor_profiles (
     CHECK (verification_status IN ('pending', 'verified', 'rejected')),
   verified_by_user_id TEXT REFERENCES users(id),
   verified_at TEXT,
-  print_preferences_json TEXT NOT NULL DEFAULT '{"paperSize":"A4","showHospitalHeader":true,"showDoctorRegNumber":true,"clinicPrinterNote":""}'
+  print_preferences_json TEXT NOT NULL DEFAULT '{"paperSize":"A4","showHospitalHeader":true,"showDoctorRegNumber":true,"clinicPrinterNote":""}',
+  speech_preferences_json TEXT NOT NULL DEFAULT '{"provider":"auto","language":"unknown","transcriptionMode":"codemix","providerConsents":{"browser":false,"sarvam":false}}'
 );
 
 -- 5. Many-to-many link allowing one doctor account across multiple hospitals
@@ -95,7 +96,7 @@ CREATE TABLE IF NOT EXISTS patient_profiles (
   updated_at TEXT NOT NULL
 );
 
--- 7. Clinical consultations (appointments/scheduling explicitly deferred from prototype scope)
+-- 7. Clinical consultations
 CREATE TABLE IF NOT EXISTS consultations (
   id TEXT PRIMARY KEY,
   hospital_id TEXT NOT NULL REFERENCES hospitals(id),
@@ -106,13 +107,28 @@ CREATE TABLE IF NOT EXISTS consultations (
   chief_complaint TEXT,
   clinical_notes TEXT,
   diagnosis TEXT,
+  reported_allergies_json TEXT NOT NULL DEFAULT '[]',
   started_at TEXT NOT NULL,
   completed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
--- 8. Searchable medicine reference database with traceable sources
+-- 8. Administrative appointment bookings are separate from clinical encounters.
+CREATE TABLE IF NOT EXISTS appointments (
+  id TEXT PRIMARY KEY,
+  hospital_id TEXT NOT NULL REFERENCES hospitals(id),
+  doctor_id TEXT NOT NULL REFERENCES doctor_profiles(id),
+  patient_id TEXT NOT NULL REFERENCES patient_profiles(id),
+  scheduled_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'scheduled'
+    CHECK (status IN ('scheduled', 'cancelled', 'completed')),
+  created_by_user_id TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 9. Searchable medicine reference database with traceable sources
 CREATE TABLE IF NOT EXISTS medicines (
   id TEXT PRIMARY KEY,
   generic_name TEXT NOT NULL,
@@ -193,6 +209,8 @@ CREATE TABLE IF NOT EXISTS prescriptions (
   speech_language TEXT NOT NULL DEFAULT 'en-IN',
   transcript_origin TEXT NOT NULL DEFAULT 'unknown',
   transcript_text TEXT,
+  extraction_review_json TEXT NOT NULL DEFAULT '{}',
+  clinical_extraction_json TEXT NOT NULL DEFAULT '{}',
   general_advice TEXT,
   follow_up_date TEXT,
   safety_warnings_acknowledged INTEGER NOT NULL DEFAULT 0,
@@ -215,6 +233,9 @@ CREATE TABLE IF NOT EXISTS prescription_items (
   frequency TEXT,
   duration TEXT,
   instructions TEXT,
+  review_status TEXT NOT NULL DEFAULT 'manual'
+    CHECK (review_status IN ('manual', 'proposed', 'confirmed')),
+  extraction_evidence_json TEXT NOT NULL DEFAULT '{}',
   sort_order INTEGER NOT NULL DEFAULT 0
 );
 
@@ -264,6 +285,8 @@ CREATE INDEX IF NOT EXISTS idx_doctor_hospitals_doctor ON doctor_hospitals(docto
 CREATE INDEX IF NOT EXISTS idx_doctor_hospitals_hospital ON doctor_hospitals(hospital_id);
 CREATE INDEX IF NOT EXISTS idx_patient_profiles_code ON patient_profiles(patient_code);
 CREATE INDEX IF NOT EXISTS idx_consultations_patient ON consultations(patient_id);
+CREATE INDEX IF NOT EXISTS idx_appointments_hospital_date ON appointments(hospital_id, scheduled_at);
+CREATE INDEX IF NOT EXISTS idx_appointments_doctor_date ON appointments(doctor_id, scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_prescriptions_patient ON prescriptions(patient_id);
 CREATE INDEX IF NOT EXISTS idx_prescriptions_consultation ON prescriptions(consultation_id);
 CREATE INDEX IF NOT EXISTS idx_consents_patient_hospital ON patient_consents(patient_id, granted_to_hospital_id, status);

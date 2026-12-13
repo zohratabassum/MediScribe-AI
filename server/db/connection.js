@@ -194,9 +194,30 @@ export async function openDatabase(dbPath) {
   // Apply schema (CREATE TABLE IF NOT EXISTS — idempotent for existing DBs)
   const schemaSql = fs.readFileSync(SCHEMA_PATH, 'utf8');
   db.exec(schemaSql);
+  const doctorProfileColumns = db.prepare('PRAGMA table_info(doctor_profiles)').all();
+  if (!doctorProfileColumns.some((column) => column.name === 'speech_preferences_json')) {
+    db.exec(`ALTER TABLE doctor_profiles ADD COLUMN speech_preferences_json TEXT NOT NULL DEFAULT '{"provider":"auto","language":"unknown","transcriptionMode":"codemix","providerConsents":{"browser":false,"sarvam":false}}'`);
+  }
   const prescriptionColumns = db.prepare('PRAGMA table_info(prescriptions)').all();
   if (!prescriptionColumns.some((column) => column.name === 'transcript_origin')) {
     db.exec("ALTER TABLE prescriptions ADD COLUMN transcript_origin TEXT NOT NULL DEFAULT 'unknown'");
+  }
+  if (!prescriptionColumns.some((column) => column.name === 'extraction_review_json')) {
+    db.exec("ALTER TABLE prescriptions ADD COLUMN extraction_review_json TEXT NOT NULL DEFAULT '{}'");
+  }
+  if (!prescriptionColumns.some((column) => column.name === 'clinical_extraction_json')) {
+    db.exec("ALTER TABLE prescriptions ADD COLUMN clinical_extraction_json TEXT NOT NULL DEFAULT '{}'");
+  }
+  const consultationColumns = db.prepare('PRAGMA table_info(consultations)').all();
+  if (!consultationColumns.some((column) => column.name === 'reported_allergies_json')) {
+    db.exec("ALTER TABLE consultations ADD COLUMN reported_allergies_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  const prescriptionItemColumns = db.prepare('PRAGMA table_info(prescription_items)').all();
+  if (!prescriptionItemColumns.some((column) => column.name === 'review_status')) {
+    db.exec("ALTER TABLE prescription_items ADD COLUMN review_status TEXT NOT NULL DEFAULT 'manual'");
+  }
+  if (!prescriptionItemColumns.some((column) => column.name === 'extraction_evidence_json')) {
+    db.exec("ALTER TABLE prescription_items ADD COLUMN extraction_evidence_json TEXT NOT NULL DEFAULT '{}'");
   }
 
   return db;

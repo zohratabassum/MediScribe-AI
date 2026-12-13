@@ -227,7 +227,9 @@ test('Sarvam adapter handles missing credentials, invalid responses, quota error
 test('speech configuration remains zero-config and validates optional timeout settings', () => {
   const config = loadConfig({ NODE_ENV: 'development', DEMO_MODE: 'true', SARVAM_API_KEY: '' });
   assert.equal(config.sarvamApiKey, '');
+  assert.equal(config.externalSpeechEnabled, true);
   assert.equal(config.sarvamSttTimeoutMs, 25000);
+  assert.equal(loadConfig({ EXTERNAL_SPEECH_ENABLED: 'false' }).externalSpeechEnabled, false);
   assert.throws(
     () => loadConfig({ SARVAM_STT_TIMEOUT_MS: '1000ms' }),
     /SARVAM_STT_TIMEOUT_MS/
@@ -328,7 +330,44 @@ test('speech status and transcription require an authenticated verified doctor',
       headers: { Cookie: doctorCookie }
     });
     assert.equal(doctorStatus.status, 200);
-    assert.equal((await doctorStatus.json()).providers.sarvam.configured, true);
+    const providers = (await doctorStatus.json()).providers;
+    assert.equal(providers.sarvam.configured, true);
+    assert.equal(providers.sarvam.enabled, true);
+    assert.equal(providers.browser.enabled, true);
+  } finally {
+    await stopServer(server, db);
+  }
+});
+
+test('external speech disable blocks browser availability and server audio requests', async () => {
+  let upstreamCalls = 0;
+  const { server, db, baseUrl } = await startServer({
+    EXTERNAL_SPEECH_ENABLED: 'false',
+    SARVAM_API_KEY: 'synthetic-mock-key',
+    SARVAM_FETCH_IMPL: async () => {
+      upstreamCalls += 1;
+      return new Response('{}', { status: 200 });
+    }
+  });
+  try {
+    const cookie = await loginDoctor(baseUrl);
+    const consultationId = await createConsultation(baseUrl, cookie);
+    const status = await fetch(`${baseUrl}/api/speech/status`, {
+      headers: { Cookie: cookie }
+    });
+    const providers = (await status.json()).providers;
+    assert.equal(providers.browser.enabled, false);
+    assert.equal(providers.sarvam.enabled, false);
+    assert.equal(providers.sarvam.configured, false);
+
+    const response = await fetch(`${baseUrl}/api/speech/transcribe`, {
+      method: 'POST',
+      headers: audioHeaders(cookie, consultationId),
+      body: Buffer.from('synthetic audio bytes')
+    });
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).code, 'external_speech_disabled');
+    assert.equal(upstreamCalls, 0);
   } finally {
     await stopServer(server, db);
   }

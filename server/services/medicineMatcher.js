@@ -139,10 +139,48 @@ function exactMethod(input, alias) {
 }
 
 function compareRankedMatches(left, right) {
+  const sameCanonicalName =
+    normalizeMedicineText(left.candidate.canonicalName) ===
+    normalizeMedicineText(right.candidate.canonicalName);
+  if (sameCanonicalName) {
+    const leftIsRxNorm = left.candidate.sourceIdentifier?.system === 'RxNorm';
+    const rightIsRxNorm = right.candidate.sourceIdentifier?.system === 'RxNorm';
+    if (leftIsRxNorm !== rightIsRxNorm) return leftIsRxNorm ? -1 : 1;
+  }
   return METHOD_ORDER[left.method] - METHOD_ORDER[right.method] ||
     right.similarityScore - left.similarityScore ||
     left.candidate.canonicalName.localeCompare(right.candidate.canonicalName) ||
     left.candidate.sourceRecordId.localeCompare(right.candidate.sourceRecordId);
+}
+
+function hasMedicineContext(transcript, start, end) {
+  const preceding = transcript.slice(Math.max(0, start - 100), start);
+  const following = transcript.slice(end, Math.min(transcript.length, end + 20));
+  const precededByQuantity = /(?:\b\d+(?:[.,]\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|एक|दो|तीन|चार|पांच|पाँच|ಒಂದು|ಎರಡು|ಮೂರು|ನಾಲ್ಕು)\s*$/iu.test(preceding);
+  if (precededByQuantity) return false;
+
+  const explicitContext = /(?:\b(?:prescrib(?:e|ed|ing)|start(?:\s+taking|\s+using)?|begin(?:\s+taking|\s+using)?|administer|give|consider|continue|discontinue|stop\s+taking|previously\s+took|used\s+to\s+take|currently\s+takes?|patient\s+(?:reports?|says?)\s+(?:taking|using|on)|allerg(?:ic|y)\s+to)|medicine\s+(?:named|called)|drug\s+called|दवा\s+(?:लिखें|दें|शुरू)|पहले|ಹಿಂದೆ|ಔಷಧಿ\s+(?:ನೀಡಿ|ಬಳಸಿ))\s+(?:(?:the|a|an)\s+)?$/iu.test(preceding);
+  if (explicitContext) return true;
+  if (/\btake\s+$/iu.test(preceding) &&
+      /^\s+(?:khaa?ne ke ba+d|subah|after (?:food|dinner)|before food|ootada nantara)(?:\s|$|[.,])/iu.test(transcript.slice(end))) return true;
+  const sentenceStart = Math.max(
+    preceding.lastIndexOf('.'),
+    preceding.lastIndexOf('!'),
+    preceding.lastIndexOf('?'),
+    preceding.lastIndexOf('।'),
+    preceding.lastIndexOf('॥'),
+    preceding.lastIndexOf('\n')
+  );
+  const sentenceContext = preceding.slice(sentenceStart + 1);
+  const coordinatedPrescription = /(?<![\p{L}\p{N}])(?:and|then|also|aur|और|ಮತ್ತು)(?![\p{L}\p{N}])\s*$/iu.test(preceding) &&
+    /\bprescrib(?:e|ed|ing)\b/iu.test(sentenceContext);
+  if (coordinatedPrescription) return true;
+  if (/^\s*(?:से\s+एलर्जी|ಅಲರ್ಜಿ)/u.test(following)) return true;
+
+  const dosageImmediatelyAfter = /^\s*(?:[,;:=-]\s*)?\d+(?:[.,]\d+)?\s*(?:mg|mcg|µg|g|iu|unit|units|tablet|tablets|tab|tabs|capsule|capsules|cap|caps|puff|puffs|drop|drops|ml|tsp|teaspoon|teaspoons)\b/iu.test(following);
+  const formulationStrengthContinues = /\d+(?:[.,]\d+)?\s*$/u.test(transcript.slice(start, end)) &&
+    /^\s*(?:mg|mcg|µg|g|iu)\b/iu.test(following);
+  return dosageImmediatelyAfter || formulationStrengthContinues;
 }
 
 function serializeCandidate(match) {
@@ -531,7 +569,13 @@ export function createMedicineMatcher(db) {
           ranked.set(match.candidate.key, match);
         }
       }
-      const matches = [...ranked.values()].sort(compareRankedMatches);
+      const equivalent = new Map();
+      for (const match of ranked.values()) {
+        const key = normalizeMedicineText(match.candidate.canonicalName);
+        const current = equivalent.get(key);
+        if (!current || compareRankedMatches(match, current) < 0) equivalent.set(key, match);
+      }
+      const matches = [...equivalent.values()].sort(compareRankedMatches);
       const returnedMatches = matches.slice(0, MAX_RETURNED_CANDIDATES);
       const truncated = candidateResult.truncated || matches.length > MAX_RETURNED_CANDIDATES;
       const ambiguous = matches.length > 1 || truncated;
@@ -655,7 +699,7 @@ export function createMedicineMatcher(db) {
         similarityScoreSemantics: 'String similarity only; not a clinical probability.'
       };
     },
-    findMentions(transcript) {
+    findMentions(transcript, supportsMention = null) {
       if (typeof transcript !== 'string') {
         throw new TypeError('Transcript must be a string');
       }
@@ -708,6 +752,7 @@ export function createMedicineMatcher(db) {
 
           const start = tokens[startIndex].start;
           const end = tokens[endIndex].end;
+          if (!hasMedicineContext(transcript, start, end)) continue;
           const resolution = this.matchName(transcript.slice(start, end));
           if (
             resolution.match &&
@@ -755,8 +800,22 @@ export function createMedicineMatcher(db) {
           resolution: span.resolution || this.matchName(originalInput)
         };
       });
+      const contextualMentions = [];
+      for (const mention of mentions) {
+        const previous = contextualMentions[contextualMentions.length - 1];
+        const matchingMethod = mention.resolution.match?.matchingMethod;
+        const strongCatalogMatch = !['fuzzy', 'phonetic'].includes(matchingMethod);
+        const connectedListItem = previous &&
+          strongCatalogMatch &&
+          !/[.!?।॥\n]/u.test(transcript.slice(previous.end, mention.start)) &&
+          /^(?:\s*(?:,|and|&)\s*)$/iu.test(transcript.slice(previous.end, mention.start));
+        if (hasMedicineContext(transcript, mention.start, mention.end) ||
+            (strongCatalogMatch && (connectedListItem || supportsMention?.(mention)))) {
+          contextualMentions.push(mention);
+        }
+      }
 
-      return { originalTranscript: transcript, mentions };
+      return { originalTranscript: transcript, mentions: contextualMentions };
     },
     getStats() {
       return { ...this.stats, cachedQueries: this.queryCache.size };

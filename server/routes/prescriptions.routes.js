@@ -7,7 +7,13 @@ import {
   findActivePatientConsent
 } from '../middleware/auth.js';
 import { evaluateAllergyConflicts, INCOMPLETE_CATALOG_SAFETY_NOTICE } from '../services/allergyCheck.js';
+import {
+  extractClinicalDraft,
+  MAX_CLINICAL_TRANSCRIPT_CHARS,
+  toLegacyExtractionItems
+} from '../services/clinicalExtractor.js';
 
+import { addContext } from '../services/contextExtraction.js';
 const router = Router();
 const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const SPEECH_LANGUAGES = new Set(['unknown', 'en-IN', 'hi-IN', 'kn-IN']);
@@ -23,6 +29,118 @@ const TRANSCRIPT_ORIGINS = new Set([
 function isValidSpeechLanguage(value) {
   return SPEECH_LANGUAGES.has(value) ||
     (typeof value === 'string' && /^[a-z]{2,3}-[A-Z]{2}$/u.test(value));
+}
+
+const REVIEW_STATUSES = new Set(['manual', 'proposed', 'confirmed']);
+const EXTRACTION_REVIEW_STATUSES = new Set(['not_applicable', 'needs_review', 'reviewed']);
+
+function validateExtractionReview(value, fallback = '{}') {
+  if (value === undefined) return { serialized: fallback };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { error: 'extraction_review must be an object' };
+  }
+  if (!EXTRACTION_REVIEW_STATUSES.has(value.status)) {
+    return { error: 'extraction_review.status is invalid' };
+  }
+  const issues = value.unresolvedIssues ?? [];
+  const resolvedIssues = value.resolvedIssues ?? [];
+  if (
+    !Array.isArray(issues) ||
+    issues.length > 50 ||
+    issues.some((issue) => typeof issue !== 'string' || issue.length > 100)
+  ) {
+    return { error: 'extraction_review.unresolvedIssues must contain at most 50 short issue codes' };
+  }
+  if (
+    !Array.isArray(resolvedIssues) ||
+    resolvedIssues.length > 50 ||
+    resolvedIssues.some((issue) => typeof issue !== 'string' || issue.length > 100)
+  ) {
+    return { error: 'extraction_review.resolvedIssues must contain at most 50 short issue codes' };
+  }
+  if (value.status === 'reviewed' && issues.length > 0) {
+    return { error: 'Reviewed extraction cannot contain unresolved issues' };
+  }
+  if (resolvedIssues.includes('patient_identity_mismatch') && value.identityMismatchAcknowledged !== true) {
+    return { error: 'Patient identity mismatch must be explicitly acknowledged' };
+  }
+  const serialized = JSON.stringify({
+    status: value.status,
+    unresolvedIssues: issues,
+    resolvedIssues,
+    identityMismatchAcknowledged: value.identityMismatchAcknowledged === true
+  });
+  if (serialized.length > 10000) return { error: 'extraction_review is too large' };
+  return { serialized };
+}
+
+function validateClinicalExtraction(value, fallback = '{}') {
+  if (value === undefined || value === null) return { serialized: fallback };
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    value.schemaVersion !== 1 ||
+    typeof value.originalTranscript !== 'string' ||
+    value.originalTranscript.length > 10000 ||
+    !Array.isArray(value.medicines) ||
+    value.medicines.length > 30
+  ) {
+    return { error: 'clinical_extraction has an invalid or unsupported structure' };
+  }
+  const serialized = JSON.stringify(value);
+  if (serialized.length > 250000) {
+    return { error: 'clinical_extraction exceeds the 250,000 character limit' };
+  }
+  return { serialized };
+}
+
+function validatePrescriptionItems(items) {
+  if (!Array.isArray(items) || items.length > 50) {
+    return 'items must be an array of at most 50 entries';
+  }
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return 'Each prescription item must be an object';
+    }
+    if (item.medicine_name !== undefined && (
+      typeof item.medicine_name !== 'string' || item.medicine_name.length > 300
+    )) {
+      return 'medicine_name must be a string of 300 characters or fewer';
+    }
+    for (const field of ['strength', 'dosage', 'frequency', 'duration', 'instructions']) {
+      if (item[field] !== undefined && (
+        typeof item[field] !== 'string' || item[field].length > 500
+      )) {
+        return `${field} must be a string of 500 characters or fewer`;
+      }
+    }
+    if (item.medicine_id !== undefined && item.medicine_id !== null && typeof item.medicine_id !== 'string') {
+      return 'medicine_id must be a string or null';
+    }
+    if (item.review_status !== undefined && !REVIEW_STATUSES.has(item.review_status)) {
+      return 'Prescription item review_status is invalid';
+    }
+    const evidence = item.extraction_evidence ?? item.extraction_evidence_json ?? {};
+    if (typeof evidence !== 'object' && typeof evidence !== 'string') {
+      return 'extraction_evidence must be an object or JSON string';
+    }
+    const serialized = typeof evidence === 'string' ? evidence : JSON.stringify(evidence);
+    if (serialized.length > 30000) return 'extraction_evidence exceeds the 30,000 character limit';
+    if (typeof evidence === 'string') {
+      try {
+        JSON.parse(evidence);
+      } catch {
+        return 'extraction_evidence must be valid JSON';
+      }
+    }
+  }
+  return null;
+}
+
+function getItemEvidenceJson(item) {
+  const evidence = item.extraction_evidence ?? item.extraction_evidence_json ?? {};
+  return typeof evidence === 'string' ? evidence : JSON.stringify(evidence);
 }
 
 function uniqueMatches(text, regex, format = (match) => match[0]) {
@@ -137,12 +255,22 @@ function findMedicineMentions(transcript, medicines) {
  * Performs a conservative allergy-record check against patient profile.
  * Explicitly marks fields for mandatory manual doctor review.
  */
-router.post('/extract', requireAuth, requireVerifiedDoctor, (req, res) => {
-  const { transcript = '', patient_id, hospital_id } = req.body ?? {};
+router.post('/extract', requireAuth, requireVerifiedDoctor, async (req, res) => {
+  const started = performance.now();
+  res.set('Cache-Control', 'no-store');
+  const { transcript = '', patient_id, hospital_id, consultation_id } = req.body ?? {};
   const { db } = req.app.locals;
 
   if (typeof transcript !== 'string' || !transcript.trim()) {
     return res.status(400).json({ error: 'Transcript text is required for extraction' });
+  }
+  if (transcript.length > MAX_CLINICAL_TRANSCRIPT_CHARS) {
+    return res.status(413).json({
+      error: `Transcript exceeds the ${MAX_CLINICAL_TRANSCRIPT_CHARS} character extraction limit`
+    });
+  }
+  if (patient_id !== undefined && patient_id !== null && typeof patient_id !== 'string') {
+    return res.status(400).json({ error: 'patient_id must be a string when provided' });
   }
   if (typeof hospital_id !== 'string' || !hospital_id || !db.prepare('SELECT id FROM hospitals WHERE id = ?').get(hospital_id)) {
     return res.status(400).json({ error: 'A valid hospital_id is required for extraction' });
@@ -151,10 +279,13 @@ router.post('/extract', requireAuth, requireVerifiedDoctor, (req, res) => {
     return res.status(403).json({ error: 'Doctor is not actively affiliated with this hospital' });
   }
 
-  // Load and authorize patient record when patient_id is provided
+  let selectedPatient = null;
   if (patient_id) {
-    const patient = db.prepare('SELECT id, primary_hospital_id FROM patient_profiles WHERE id = ?').get(patient_id);
+    const patient = db.prepare(
+      'SELECT id, full_name, patient_code, primary_hospital_id FROM patient_profiles WHERE id = ?'
+    ).get(patient_id);
     if (!patient) return res.status(404).json({ error: 'Patient not found' });
+    selectedPatient = patient;
     const hasLocalEncounter = db.prepare(
       'SELECT id FROM consultations WHERE patient_id = ? AND hospital_id = ? LIMIT 1'
     ).get(patient_id, hospital_id);
@@ -164,52 +295,127 @@ router.post('/extract', requireAuth, requireVerifiedDoctor, (req, res) => {
     }
   }
 
-  // Match exact catalog names, then limit field extraction to that medicine’s transcript segment.
-  const allMeds = db.prepare(
-    `SELECT id, generic_name, brand_names_json, active_ingredients
-     FROM medicines`
-  ).all();
-
-  const mentions = findMedicineMentions(transcript, allMeds);
-  const matchedMedicines = [];
-
-  for (let index = 0; index < mentions.length; index += 1) {
-    const { medicine: med, brands, start } = mentions[index];
-    const end = mentions[index + 1]?.start ?? transcript.length;
-    const segment = transcript.slice(start, end);
-    const strength = extractStrength(segment);
-    const dosage = extractDosage(segment);
-    const frequency = extractFrequency(segment);
-    const duration = extractDuration(segment);
-    const instructions = extractInstructions(segment);
-    const missingFields = [];
-    if (!strength) missingFields.push('strength');
-    if (!dosage) missingFields.push('dosage');
-    if (!frequency) missingFields.push('frequency');
-    if (!duration) missingFields.push('duration');
-
-    matchedMedicines.push({
-      medicine_id: med.id,
-      medicine_name: `${med.generic_name}${brands.length ? ` (${brands[0]})` : ''}`,
-      strength,
-      dosage,
-      frequency,
-      duration,
-      instructions,
-      needsReview: missingFields.length > 0,
-      missingFields
-    });
+  let consultationDate = null;
+  if (consultation_id !== undefined) {
+    if (typeof consultation_id !== 'string' || !consultation_id) {
+      return res.status(400).json({ error: 'consultation_id must be a non-empty string' });
+    }
+    const consultation = db.prepare(
+      'SELECT id, doctor_id, patient_id, hospital_id, status, started_at FROM consultations WHERE id = ?'
+    ).get(consultation_id);
+    if (!consultation) return res.status(404).json({ error: 'Consultation not found' });
+    if (
+      consultation.doctor_id !== req.doctorProfile.id ||
+      consultation.hospital_id !== hospital_id ||
+      consultation.patient_id !== patient_id
+    ) {
+      return res.status(403).json({ error: 'Extraction context does not match the authorized consultation' });
+    }
+    if (consultation.status !== 'in_progress') {
+      return res.status(409).json({ error: 'Extraction requires an active consultation' });
+    }
+    consultationDate = consultation.started_at;
   }
 
-  const { allergyWarnings, safetyNotice } = evaluateAllergyConflicts(db, patient_id, matchedMedicines);
+  let matcher;
+  try {
+    matcher = await req.app.locals.medicineCatalog.getMatcher();
+  } catch {
+    return res.status(503).json({ error: 'Medicine matching is temporarily unavailable; the transcript was not extracted' });
+  }
+
+  let clinicalExtraction;
+  try {
+    clinicalExtraction = extractClinicalDraft({ transcript, matcher, selectedPatient, consultationDate });
+  } catch (error) {
+    if (error instanceof RangeError) {
+      return res.status(413).json({ error: error.message });
+    }
+    return res.status(500).json({ error: 'Clinical extraction could not process this transcript' });
+  }
+
+  clinicalExtraction.context = consultation_id && req.body.synthetic_context_consent === true
+    ? { status: 'pending', reason: 'analysis_pending', suggestions: [] }
+    : { status: 'local', reason: 'consent_not_granted', suggestions: [] };
+  clinicalExtraction.elapsedMs = Math.round(performance.now() - started);
+  const extractedItems = toLegacyExtractionItems(clinicalExtraction);
+  const activeItems = extractedItems.filter((item) => item.intent === 'current_prescription');
+  const { allergyWarnings, safetyNotice } = evaluateAllergyConflicts(db, patient_id, activeItems);
 
   return res.json({
-    extractedItems: matchedMedicines,
+    extractedItems,
+    clinicalExtraction,
     allergyWarnings,
     safetyNotice,
     requiresManualReview: true,
     disclaimer: `Extracted suggestions are assistive only. The consulting doctor must verify all medicine names, doses, and directions. ${INCOMPLETE_CATALOG_SAFETY_NOTICE}`
   });
+});
+
+router.post('/extract/context', requireAuth, requireVerifiedDoctor, async (req, res) => {
+  const { transcript, patient_id, hospital_id, consultation_id } = req.body ?? {};
+  const { db } = req.app.locals;
+  if (req.body?.synthetic_context_consent !== true) {
+    return res.status(403).json({ error: 'Explicit Gemini context consent is required' });
+  }
+  if (typeof transcript !== 'string' || !transcript.trim()) {
+    return res.status(400).json({ error: 'Transcript text is required for context analysis' });
+  }
+  if (transcript.length > MAX_CLINICAL_TRANSCRIPT_CHARS) {
+    return res.status(413).json({
+      error: `Transcript exceeds the ${MAX_CLINICAL_TRANSCRIPT_CHARS} character analysis limit`
+    });
+  }
+  if (typeof hospital_id !== 'string' || !hospital_id ||
+      typeof patient_id !== 'string' || !patient_id ||
+      typeof consultation_id !== 'string' || !consultation_id) {
+    return res.status(400).json({ error: 'An authorized consultation, patient, and hospital are required' });
+  }
+  if (!db.prepare('SELECT id FROM hospitals WHERE id = ?').get(hospital_id) ||
+      !checkDoctorHospitalAffiliation(db, req.doctorProfile.id, hospital_id)) {
+    return res.status(403).json({ error: 'Doctor is not authorized for this hospital' });
+  }
+  const patient = db.prepare(
+    'SELECT id, full_name, patient_code, primary_hospital_id FROM patient_profiles WHERE id = ?'
+  ).get(patient_id);
+  if (!patient) return res.status(404).json({ error: 'Patient not found' });
+  const consultation = db.prepare(
+    'SELECT id, doctor_id, patient_id, hospital_id, status, started_at FROM consultations WHERE id = ?'
+  ).get(consultation_id);
+  if (!consultation) return res.status(404).json({ error: 'Consultation not found' });
+  if (consultation.doctor_id !== req.doctorProfile.id ||
+      consultation.patient_id !== patient_id ||
+      consultation.hospital_id !== hospital_id) {
+    return res.status(403).json({ error: 'Context analysis does not match the authorized consultation' });
+  }
+  if (consultation.status !== 'in_progress') {
+    return res.status(409).json({ error: 'Context analysis requires an active consultation' });
+  }
+  const hasLocalEncounter = db.prepare(
+    'SELECT id FROM consultations WHERE patient_id = ? AND hospital_id = ? LIMIT 1'
+  ).get(patient_id, hospital_id);
+  const activeConsent = findActivePatientConsent(db, patient_id, hospital_id, req.doctorProfile.id);
+  if (patient.primary_hospital_id !== hospital_id && !hasLocalEncounter && !activeConsent) {
+    return res.status(403).json({ error: 'Patient is not accessible at this hospital' });
+  }
+
+  try {
+    const matcher = await req.app.locals.medicineCatalog.getMatcher();
+    const clinicalExtraction = extractClinicalDraft({
+      transcript,
+      matcher,
+      selectedPatient: patient,
+      consultationDate: consultation.started_at
+    });
+    await addContext(
+      clinicalExtraction,
+      req.app.locals.config.geminiApiKey,
+      req.app.locals.contextRequest
+    );
+    return res.json({ clinicalExtraction });
+  } catch {
+    return res.status(503).json({ error: 'Context analysis is temporarily unavailable' });
+  }
 });
 
 /**
@@ -224,6 +430,8 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
     speech_language = 'en-IN',
     transcript_origin = 'manual',
     transcript_text = '',
+    extraction_review,
+    clinical_extraction,
     general_advice = '',
     follow_up_date = null,
     items = []
@@ -239,6 +447,48 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
   }
   if (!isValidSpeechLanguage(speech_language) || !TRANSCRIPT_ORIGINS.has(transcript_origin)) {
     return res.status(400).json({ error: 'speech_language or transcript_origin is invalid' });
+  }
+  if (typeof transcript_text !== 'string') {
+    return res.status(400).json({ error: 'transcript_text must be a string' });
+  }
+  if (transcript_text.length > MAX_CLINICAL_TRANSCRIPT_CHARS) {
+    return res.status(413).json({
+      error: `Transcript exceeds the ${MAX_CLINICAL_TRANSCRIPT_CHARS} character limit`
+    });
+  }
+  const itemError = validatePrescriptionItems(items);
+  if (itemError) return res.status(400).json({ error: itemError });
+  const extractionReviewValidation = validateExtractionReview(
+    extraction_review,
+    JSON.stringify({
+      status: items.some((item) => item?.review_status === 'proposed') ? 'needs_review' : 'not_applicable',
+      unresolvedIssues: [],
+      resolvedIssues: [],
+      identityMismatchAcknowledged: false
+    })
+  );
+  if (extractionReviewValidation.error) {
+    return res.status(400).json({ error: extractionReviewValidation.error });
+  }
+  const clinicalExtractionValidation = validateClinicalExtraction(clinical_extraction);
+  if (clinicalExtractionValidation.error) {
+    return res.status(400).json({ error: clinicalExtractionValidation.error });
+  }
+  const extractionReviewState = JSON.parse(extractionReviewValidation.serialized);
+  const clinicalExtractionState = JSON.parse(clinicalExtractionValidation.serialized);
+  if (
+    clinicalExtractionState.schemaVersion === 1 &&
+    clinicalExtractionState.originalTranscript !== transcript_text
+  ) {
+    return res.status(409).json({
+      error: 'Clinical extraction evidence does not match the saved transcript; analyze the current transcript again'
+    });
+  }
+  if (
+    items.some((item) => item.review_status === 'proposed') &&
+    clinicalExtractionState.schemaVersion !== 1
+  ) {
+    return res.status(400).json({ error: 'Proposed medicine items require source-backed clinical extraction evidence' });
   }
   if (!db.prepare('SELECT id FROM hospitals WHERE id = ?').get(hospital_id)) {
     return res.status(400).json({ error: 'hospital_id must identify an existing hospital' });
@@ -277,9 +527,9 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
     db.prepare(
       `INSERT INTO prescriptions (
         id, prescription_number, consultation_id, hospital_id, doctor_id, patient_id,
-        status, speech_language, transcript_origin, transcript_text, general_advice, follow_up_date,
+        status, speech_language, transcript_origin, transcript_text, extraction_review_json, clinical_extraction_json, general_advice, follow_up_date,
         safety_warnings_acknowledged, last_autosaved_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
     ).run(
       prescriptionId,
       prescriptionNumber,
@@ -290,6 +540,8 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
       speech_language,
       transcript_origin,
       transcript_text,
+      extractionReviewValidation.serialized,
+      clinicalExtractionValidation.serialized,
       general_advice,
       follow_up_date,
       now,
@@ -299,8 +551,9 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
 
     const insertItem = db.prepare(
       `INSERT INTO prescription_items (
-        id, prescription_id, medicine_id, medicine_name, strength, dosage, frequency, duration, instructions, sort_order
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        id, prescription_id, medicine_id, medicine_name, strength, dosage, frequency, duration, instructions,
+        review_status, extraction_evidence_json, sort_order
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     let sortOrder = 1;
@@ -316,6 +569,8 @@ router.post('/', requireAuth, requireVerifiedDoctor, (req, res) => {
           item.frequency || '',
           item.duration || '',
           item.instructions || '',
+          item.review_status || 'manual',
+          getItemEvidenceJson(item),
           sortOrder++
         );
       }
@@ -372,6 +627,10 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
   if (hasItems && !Array.isArray(body.items)) {
     return res.status(400).json({ error: 'items must be an array when provided' });
   }
+  if (hasItems) {
+    const itemError = validatePrescriptionItems(body.items);
+    if (itemError) return res.status(400).json({ error: itemError });
+  }
 
   const nextGeneralAdvice = hasOwn(body, 'general_advice')
     ? (body.general_advice ?? '')
@@ -388,8 +647,47 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
   const nextTranscriptOrigin = hasOwn(body, 'transcript_origin')
     ? body.transcript_origin
     : existing.transcript_origin;
+  if (typeof nextTranscriptText !== 'string') {
+    return res.status(400).json({ error: 'transcript_text must be a string' });
+  }
+  if (nextTranscriptText.length > MAX_CLINICAL_TRANSCRIPT_CHARS) {
+    return res.status(413).json({
+      error: `Transcript exceeds the ${MAX_CLINICAL_TRANSCRIPT_CHARS} character limit`
+    });
+  }
   if (!isValidSpeechLanguage(nextSpeechLanguage) || !TRANSCRIPT_ORIGINS.has(nextTranscriptOrigin)) {
     return res.status(400).json({ error: 'speech_language or transcript_origin is invalid' });
+  }
+  const extractionReviewValidation = validateExtractionReview(
+    body.extraction_review,
+    existing.extraction_review_json || '{}'
+  );
+  if (extractionReviewValidation.error) {
+    return res.status(400).json({ error: extractionReviewValidation.error });
+  }
+  const clinicalExtractionValidation = validateClinicalExtraction(
+    body.clinical_extraction,
+    existing.clinical_extraction_json || '{}'
+  );
+  if (clinicalExtractionValidation.error) {
+    return res.status(400).json({ error: clinicalExtractionValidation.error });
+  }
+  const clinicalExtractionState = JSON.parse(clinicalExtractionValidation.serialized);
+  if (
+    clinicalExtractionState.schemaVersion === 1 &&
+    clinicalExtractionState.originalTranscript !== nextTranscriptText
+  ) {
+    return res.status(409).json({
+      error: 'Clinical extraction evidence does not match the saved transcript; analyze the current transcript again'
+    });
+  }
+  const extractionReviewState = JSON.parse(extractionReviewValidation.serialized);
+  if (
+    hasItems &&
+    body.items.some((item) => item.review_status === 'proposed') &&
+    clinicalExtractionState.schemaVersion !== 1
+  ) {
+    return res.status(400).json({ error: 'Proposed medicine items require source-backed clinical extraction evidence' });
   }
 
   const now = new Date().toISOString();
@@ -400,6 +698,8 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
        SET general_advice = ?,
            follow_up_date = ?,
            transcript_text = ?,
+           extraction_review_json = ?,
+           clinical_extraction_json = ?,
            speech_language = ?,
            transcript_origin = ?,
            last_autosaved_at = ?,
@@ -409,6 +709,8 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
       nextGeneralAdvice,
       nextFollowUpDate,
       nextTranscriptText,
+      extractionReviewValidation.serialized,
+      clinicalExtractionValidation.serialized,
       nextSpeechLanguage,
       nextTranscriptOrigin,
       now,
@@ -421,8 +723,9 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
 
       const insertItem = db.prepare(
         `INSERT INTO prescription_items (
-          id, prescription_id, medicine_id, medicine_name, strength, dosage, frequency, duration, instructions, sort_order
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            id, prescription_id, medicine_id, medicine_name, strength, dosage, frequency, duration, instructions,
+            review_status, extraction_evidence_json, sort_order
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
       let sortOrder = 1;
@@ -438,6 +741,8 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
             item.frequency || '',
             item.duration || '',
             item.instructions || '',
+            item.review_status || 'manual',
+            getItemEvidenceJson(item),
             sortOrder++
           );
         }
@@ -462,7 +767,7 @@ router.put('/:id', requireAuth, requireVerifiedDoctor, (req, res) => {
  * Mandatory doctor sign-off: Validates items, revalidates allergies, locks the prescription,
  * marks consultation completed, and records append-only audit trail.
  */
-router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
+router.post('/:id/approve', requireAuth, requireVerifiedDoctor, async (req, res) => {
   const { db } = req.app.locals;
   if (req.body?.doctor_verified !== true) {
     return res.status(400).json({ error: 'Doctor verification is required before approving this prescription' });
@@ -494,6 +799,224 @@ router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
   const items = db.prepare('SELECT * FROM prescription_items WHERE prescription_id = ?').all(rx.id);
   if (items.length === 0) {
     return res.status(400).json({ error: 'Cannot approve an empty prescription. Add at least one medicine item.' });
+  }
+
+  let extractionReview;
+  try {
+    extractionReview = JSON.parse(rx.extraction_review_json || '{}');
+  } catch {
+    return res.status(409).json({
+      error: 'Cannot approve because extraction review metadata is invalid',
+      requiresExtractionReview: true
+    });
+  }
+  const proposedItems = items.filter((item) => item.review_status === 'proposed');
+  const unresolvedEvidence = [];
+  const confirmedExtractedItems = [];
+  let clinicalExtraction = {};
+  let freshExtraction = null;
+  try {
+    clinicalExtraction = JSON.parse(rx.clinical_extraction_json || '{}');
+  } catch {
+    return res.status(409).json({
+      error: 'Cannot approve because clinical extraction evidence is invalid',
+      requiresExtractionReview: true
+    });
+  }
+
+  if (clinicalExtraction.schemaVersion === 1) {
+    if (clinicalExtraction.originalTranscript !== rx.transcript_text) {
+      return res.status(409).json({
+        error: 'The transcript changed after extraction. Analyze the current transcript before approval.',
+        requiresExtractionReview: true,
+        staleEvidence: true
+      });
+    }
+    if (req.body?.review_confirmation !== true) {
+      return res.status(400).json({
+        error: 'Explicit clinician review confirmation is required before approving extracted suggestions',
+        requiresExtractionReview: true
+      });
+    }
+    if (extractionReview.unresolvedIssues?.length > 0) {
+      return res.status(400).json({
+        error: 'Review the inline extraction flags before approval',
+        requiresExtractionReview: true,
+        unresolvedIssues: extractionReview.unresolvedIssues || []
+      });
+    }
+
+    let matcher;
+    try {
+      matcher = await req.app.locals.medicineCatalog.getMatcher();
+    } catch {
+      return res.status(503).json({
+        error: 'Clinical evidence could not be revalidated; approval is unavailable',
+        requiresExtractionReview: true
+      });
+    }
+    const patient = db.prepare(
+      'SELECT id, full_name, patient_code FROM patient_profiles WHERE id = ?'
+    ).get(rx.patient_id);
+    const consultationDate = db.prepare(
+      'SELECT started_at FROM consultations WHERE id = ?'
+    ).get(rx.consultation_id)?.started_at ?? null;
+    try {
+      freshExtraction = extractClinicalDraft({
+        transcript: rx.transcript_text,
+        matcher,
+        selectedPatient: patient,
+        consultationDate
+      });
+    } catch {
+      return res.status(409).json({
+        error: 'Clinical evidence could not be revalidated; analyze the transcript again',
+        requiresExtractionReview: true
+      });
+    }
+
+    const resolvedIssues = new Set(extractionReview.resolvedIssues || []);
+    if (freshExtraction.issues.length && !resolvedIssues.has('clinical_extraction_issues')) {
+      return res.status(400).json({
+        error: 'Review and resolve the extraction flags before approval',
+        requiresExtractionReview: true,
+        unresolvedIssues: freshExtraction.issues.map((issue) => issue.code)
+      });
+    }
+    if (
+      freshExtraction.patientIdentity.mismatch &&
+      (!extractionReview.identityMismatchAcknowledged ||
+        !resolvedIssues.has('patient_identity_mismatch'))
+    ) {
+      return res.status(400).json({
+        error: 'The dictated patient identity mismatch requires explicit acknowledgment',
+        requiresExtractionReview: true,
+        unresolvedIssues: ['patient_identity_mismatch']
+      });
+    }
+    const unresolvedClinicalFields = Object.entries(freshExtraction.fields)
+      .filter(([, proposal]) => ['conflicting', 'ambiguous'].includes(proposal.status))
+      .map(([field]) => `clinical_field_conflict_${field}`)
+      .filter((issue) => !resolvedIssues.has(issue));
+    if (unresolvedClinicalFields.length) {
+      return res.status(400).json({
+        error: 'Resolve conflicting clinical fields before approval',
+        requiresExtractionReview: true,
+        unresolvedIssues: unresolvedClinicalFields
+      });
+    }
+    const unresolvedAllergies = freshExtraction.reportedAllergies
+      .map((_, index) => `reported_allergy_${index}`)
+      .filter((issue) => !resolvedIssues.has(issue));
+    if (unresolvedAllergies.length) {
+      return res.status(400).json({
+        error: 'Review dictated allergy statements before approval',
+        requiresExtractionReview: true,
+        unresolvedIssues: unresolvedAllergies
+      });
+    }
+
+    const extractedByKey = new Map(freshExtraction.medicines.map((item) => [item.key, item]));
+    for (const item of items) {
+      let evidence;
+      try {
+        evidence = JSON.parse(item.extraction_evidence_json || '{}');
+      } catch {
+        unresolvedEvidence.push('invalid_extraction_evidence');
+        continue;
+      }
+      if (evidence.source !== 'clinical-extractor') {
+        if (item.review_status === 'proposed') unresolvedEvidence.push('unverifiable_proposed_item');
+        continue;
+      }
+
+      const sourceMention = extractedByKey.get(evidence.sourceMedicineKey);
+      if (sourceMention && sourceMention.intent !== 'current_prescription') {
+        const supported = sourceMention.intent === 'unspecified' &&
+          sourceMention.resolution.status === 'matched' && !sourceMention.resolution.confirmationRequired &&
+          ['frequency','instructions','dosage','duration'].some(field =>
+            ['explicit','corrected'].includes(sourceMention.fields[field].status));
+        if (!supported) unresolvedEvidence.push('unsupported_prescribing_intent');
+      }
+      if (
+        evidence.stale === true ||
+        evidence.sourceTranscript !== rx.transcript_text ||
+        !sourceMention ||
+        evidence.originalName !== sourceMention.originalName ||
+        JSON.stringify(evidence.originalEvidence) !== JSON.stringify(sourceMention.evidence)
+      ) {
+        unresolvedEvidence.push('stale_extraction_evidence');
+        continue;
+      }
+      if (Array.isArray(evidence.unresolvedIssues) && evidence.unresolvedIssues.length) {
+        unresolvedEvidence.push(...evidence.unresolvedIssues);
+      }
+      const currentNameResolution = matcher.matchName(item.medicine_name || '');
+      const selectedCandidateMatches = evidence.selectedCandidate &&
+        currentNameResolution.candidates.some((candidate) =>
+          candidate.canonicalName === evidence.selectedCandidate.canonicalName &&
+          candidate.sourceRecordId === evidence.selectedCandidate.sourceRecordId &&
+          (candidate.terminologyId || null) === (evidence.selectedCandidate.terminologyId || null) &&
+          (candidate.legacyMedicineId || null) === (item.medicine_id || null)
+        );
+      const originalNameAccepted = evidence.originalNameAccepted === true &&
+        item.medicine_name === sourceMention.originalName;
+      if (evidence.selectedCandidate && !selectedCandidateMatches) {
+        unresolvedEvidence.push('medicine_candidate_mismatch');
+      }
+      if (
+        sourceMention.requiresMedicineSelection &&
+        !selectedCandidateMatches &&
+        !originalNameAccepted
+      ) {
+        unresolvedEvidence.push('medicine_name_unresolved');
+      }
+      if (item.medicine_name !== sourceMention.originalName && !selectedCandidateMatches) {
+        unresolvedEvidence.push('medicine_name_unresolved');
+      }
+      if (
+        item.medicine_id &&
+        !currentNameResolution.candidates.some((candidate) =>
+          candidate.legacyMedicineId === item.medicine_id
+        )
+      ) {
+        unresolvedEvidence.push('medicine_identity_mismatch');
+      }
+      for (const field of ['strength', 'dosage', 'frequency', 'duration', 'instructions']) {
+        if (
+          ['conflicting', 'ambiguous'].includes(sourceMention.fields[field].status) &&
+          !item[field]?.trim()
+        ) {
+          unresolvedEvidence.push(`field:${field}`);
+        }
+      }
+      confirmedExtractedItems.push(item);
+    }
+  } else if (proposedItems.length > 0) {
+    unresolvedEvidence.push('unverifiable_proposed_item');
+  }
+
+  for (const item of items) {
+    try {
+      const evidence = JSON.parse(item.extraction_evidence_json || '{}');
+      if (Array.isArray(evidence.unresolvedIssues) && evidence.unresolvedIssues.length > 0) {
+        unresolvedEvidence.push(...evidence.unresolvedIssues);
+      }
+    } catch {
+      unresolvedEvidence.push('invalid_extraction_evidence');
+    }
+  }
+  const unresolvedReviewIssues = [
+    ...(Array.isArray(extractionReview.unresolvedIssues) ? extractionReview.unresolvedIssues : []),
+    ...unresolvedEvidence
+  ];
+  if (unresolvedReviewIssues.length > 0) {
+    return res.status(400).json({
+      error: 'Cannot approve while extracted items or clinical conflicts remain unresolved',
+      requiresExtractionReview: true,
+      unresolvedIssues: [...new Set(unresolvedReviewIssues)],
+      proposedItemCount: proposedItems.length
+    });
   }
 
   // Validate that all medicine items have clinically required fields completed before approval
@@ -538,6 +1061,20 @@ router.post('/:id/approve', requireAuth, requireVerifiedDoctor, (req, res) => {
   const now = new Date().toISOString();
 
   db.transaction(() => {
+    const confirmItem = db.prepare(`
+      UPDATE prescription_items
+      SET review_status = 'confirmed', extraction_evidence_json = ?
+      WHERE id = ? AND prescription_id = ?
+    `);
+    for (const item of confirmedExtractedItems) {
+      const evidence = JSON.parse(item.extraction_evidence_json || '{}');
+      confirmItem.run(
+        JSON.stringify({ ...evidence, reviewConfirmed: true }),
+        item.id,
+        rx.id
+      );
+    }
+
     // 1. Lock prescription
     db.prepare(
       `UPDATE prescriptions

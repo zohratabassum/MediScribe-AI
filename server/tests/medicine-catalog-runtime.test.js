@@ -151,6 +151,35 @@ test('versioned initialization upgrades terminology without changing existing pr
   }
 });
 
+test('existing database migration adds clinical extraction persistence without losing prior prescription rows', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'mediscribe-extraction-migration-'));
+  const databasePath = path.join(directory, 'legacy.db');
+  let db;
+
+  try {
+    db = await openDatabase(databasePath);
+    seedDatabase(db);
+    const reference = insertPrescriptionReference(db);
+    db.exec('ALTER TABLE prescriptions DROP COLUMN clinical_extraction_json');
+    db.close();
+    db = null;
+
+    db = await openDatabase(databasePath);
+    const prescriptionColumns = db.prepare('PRAGMA table_info(prescriptions)').all();
+    assert.ok(prescriptionColumns.some((column) => column.name === 'clinical_extraction_json'));
+    assert.deepEqual(
+      db.prepare(`
+        SELECT id, prescription_id, medicine_id, medicine_name
+        FROM prescription_items WHERE id = ?
+      `).get('synthetic-runtime-item'),
+      reference
+    );
+  } finally {
+    db?.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('existing complete catalog without a marker is verified rather than reimported', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'mediscribe-runtime-reconcile-'));
   const record = catalogRecord();

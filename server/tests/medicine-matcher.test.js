@@ -136,14 +136,14 @@ test('phonetic candidates remain ambiguous and require confirmation', async () =
   db.close();
 });
 
-test('multi-word and repeated mentions retain the original transcript and offsets', async () => {
+test('multi-word and repeated medicine mentions retain the original transcript and offsets', async () => {
   const db = await createFixtureDb({
     records: [catalogRecord('SYN-006', 'qelvetracin', [
       { value: 'qelvetracin sodium', kind: 'alias', language: 'en', sourceTermType: 'SY' }
     ])]
   });
   const matcher = createMedicineMatcher(db);
-  const transcript = 'Take qelvetracin sodium; then qelvetracin.';
+  const transcript = 'Prescribe qelvetracin sodium; then qelvetracin 1 tablet.';
   const result = matcher.findMentions(transcript);
 
   assert.equal(result.originalTranscript, transcript);
@@ -182,11 +182,13 @@ test('unknown names and ordinary symptoms do not create medicine mentions', asyn
   db.close();
 });
 
-test('duplicate exact terminology is reported as ambiguous, never silently substituted', async () => {
+test('distinct clinical candidates sharing a term remain ambiguous', async () => {
   const db = await createFixtureDb({
     records: [
       catalogRecord('SYN-008', 'shared synthetic term'),
-      catalogRecord('SYN-009', 'shared synthetic term')
+      catalogRecord('SYN-009', 'shared synthetic term (different formulation)', [
+        { value: 'shared synthetic term', kind: 'generic', language: 'en', sourceTermType: 'IN' }
+      ])
     ]
   });
   const matcher = createMedicineMatcher(db);
@@ -196,6 +198,55 @@ test('duplicate exact terminology is reported as ambiguous, never silently subst
   assert.equal(result.confirmationRequired, true);
   assert.equal(result.candidateCount, 2);
   assert.equal(result.alternatives.length, 1);
+  db.close();
+});
+
+test('equivalent candidates with the same canonical medicine name are deduplicated', async () => {
+  const db = await createFixtureDb({
+    records: [
+      catalogRecord('SYN-013', 'shared synthetic medicine'),
+      catalogRecord('SYN-014', 'shared synthetic medicine')
+    ]
+  });
+  const matcher = createMedicineMatcher(db);
+  const result = matcher.matchName('shared synthetic medicine');
+
+  assert.equal(result.status, 'matched');
+  assert.equal(result.candidateCount, 1);
+  assert.equal(result.candidates.length, 1);
+  db.close();
+});
+
+test('fuzzy and phonetic transcript matches require supporting medicine context', async () => {
+  const db = await createFixtureDb({
+    records: [
+      catalogRecord('SYN-015', 'PreserVision'),
+      catalogRecord('SYN-016', 'Tabloid'),
+      catalogRecord('SYN-017', 'Aftera'),
+      catalogRecord('SYN-019', 'Afterpill'),
+      catalogRecord('SYN-018', 'water'),
+      catalogRecord('SYN-020', 'qelvetracin')
+    ]
+  });
+  const matcher = createMedicineMatcher(db);
+
+  assert.equal(matcher.matchName('Prescribing').match.matchingMethod, 'phonetic');
+  assert.deepEqual(
+    matcher.findMentions('Prescribing qelvetracin').mentions.map((mention) => mention.originalInput),
+    ['qelvetracin']
+  );
+  assert.equal(matcher.findMentions('Prescribing is difficult.').mentions.length, 0);
+  assert.equal(matcher.findMentions('one Tablet after food; drink water.').mentions.length, 0);
+  assert.deepEqual(
+    matcher.findMentions('Prescribe qelvetracin 1 tablet twice daily for 3 days after food.')
+      .mentions.map((mention) => mention.originalInput),
+    ['qelvetracin']
+  );
+  assert.deepEqual(
+    matcher.findMentions('The patient felt better after treatment.').mentions,
+    []
+  );
+  assert.equal(matcher.findMentions('Prescribe Preservision 1 tablet.').mentions[0].originalInput, 'Preservision');
   db.close();
 });
 

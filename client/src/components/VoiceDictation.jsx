@@ -9,14 +9,21 @@ import {
 } from '../services/speech/recordingState.js';
 import { createBrowserSpeechSession, getBrowserSpeechConstructor } from '../services/speech/browserSpeechProvider.js';
 import { transcribeWithSarvam } from '../services/speech/sarvamSpeechProvider.js';
+import { fetchLocalKwsStatus, startLocalKwsListener } from '../services/speech/localKwsClient.js';
+
+function removeVoiceControlPhrases(text) {
+  return String(text || '')
+    .replace(/\bmediscribe\b[\s,;:.-]{0,16}\b(?:pause|resume|stop)\b[.!?,;:]?/giu, ' ')
+    .replace(/\s{2,}/gu, ' ')
+    .trim();
+}
 
 const LANGUAGE_OPTIONS = [
   { value: 'unknown', label: 'Automatic language detection' },
-  { value: 'en-IN', label: 'English (India) · en-IN' },
-  { value: 'hi-IN', label: 'Hindi (India) · hi-IN' },
-  { value: 'kn-IN', label: 'Kannada (India) · kn-IN' }
+  { value: 'en-IN', label: 'English (India)' },
+  { value: 'hi-IN', label: 'Hindi (India)' },
+  { value: 'kn-IN', label: 'Kannada (India)' }
 ];
-const BROWSER_LANGUAGE_OPTIONS = LANGUAGE_OPTIONS.filter((option) => option.value !== 'unknown');
 const SARVAM_MODES = [
   { value: 'transcribe', label: 'Original-language transcription' },
   { value: 'codemix', label: 'Code-mixed text' },
@@ -90,24 +97,49 @@ export default function VoiceDictation({
   extracting,
   patientId,
   consultationId,
-  hospitalId
+  hospitalId,
+  speechPreferences,
+  onSpeechPreferencesChange,
+  onOpenSpeechSettings,
+  geminiConsent = false,
+  localKwsAudioContext = null,
+  voiceCommandsEnabled = false,
+  wakeAutoStartCount = 0,
+  onRecordingStateChange,
 }) {
   const [recordingState, setRecordingState] = useState(RECORDING_STATES.IDLE);
+  const [audioFeedback, setAudioFeedback] = useState(() => {
+    try { return localStorage.getItem('mediscribe.voice.feedback') !== 'false'; } catch { return true; }
+  });
+  const [localKwsAvailable, setLocalKwsAvailable] = useState(false);
+  const [voiceCommandNotice, setVoiceCommandNotice] = useState('');
+  const lastWakeAutoStartRef = useRef(wakeAutoStartCount);
+  const commandActionRefs = useRef({});
   const [selectedProvider, setSelectedProvider] = useState(
-    () => getDefaultSpeechProvider(Boolean(getBrowserSpeechConstructor()))
+    speechPreferences?.provider && speechPreferences.provider !== 'auto'
+      ? speechPreferences.provider : 'manual'
   );
   const [selectedLanguage, setSelectedLanguage] = useState(
-    LANGUAGE_OPTIONS.some((option) => option.value === speechLanguage) ? speechLanguage : 'unknown'
+    LANGUAGE_OPTIONS.some((option) => option.value === speechPreferences?.language)
+      ? speechPreferences.language
+      : LANGUAGE_OPTIONS.some((option) => option.value === speechLanguage) ? speechLanguage : 'unknown'
   );
-  const [selectedMode, setSelectedMode] = useState('verbatim');
+  const [selectedMode, setSelectedMode] = useState(speechPreferences?.transcriptionMode || 'codemix');
   const [providerStatus, setProviderStatus] = useState(null);
+  const [externalSpeechEnabled, setExternalSpeechEnabled] = useState(false);
   const [statusError, setStatusError] = useState('');
-  const [consentGiven, setConsentGiven] = useState(false);
+  const browserConsentGiven = speechPreferences?.providerConsents?.browser === true;
+  const sarvamConsentGiven = speechPreferences?.providerConsents?.sarvam === true;
   const [errorMessage, setErrorMessage] = useState('');
   const [interimTranscript, setInterimTranscript] = useState('');
+  const [unconfirmedTranscript, setUnconfirmedTranscript] = useState('');
   const [elapsedMs, setElapsedMs] = useState(0);
+  const clips = useRef([]);
+  const clipStart = useRef(0);
+  const rotating = useRef(false);
 
   const sessionIdRef = useRef(0);
+  const previousProviderRef = useRef(selectedProvider);
   const speechSessionRef = useRef(null);
   const mediaRecorderRef = useRef(null);
   const mediaStreamRef = useRef(null);
@@ -115,14 +147,40 @@ export default function VoiceDictation({
   const abortControllerRef = useRef(null);
   const seenSegmentsRef = useRef(new Set());
   const stopReasonRef = useRef('unexpected');
+  const interimTranscriptRef = useRef('');
+  const unconfirmedSegmentIdRef = useRef(null);
+  const finalTranscriptAvailableRef = useRef(false);
+  const autoExtractedSessionRef = useRef(null);
+  const onExtractRef = useRef(onExtract);
   const timerRef = useRef(null);
   const activeStartedAtRef = useRef(null);
   const elapsedBeforeStartRef = useRef(0);
   const noSpeechRef = useRef(false);
 
+  onExtractRef.current = onExtract;
+
+
+  useEffect(() => {
+    try { localStorage.setItem('mediscribe.voice.feedback', String(audioFeedback)); } catch { }
+  }, [audioFeedback]);
+
+  function speakConfirmation(message) {
+    if (!audioFeedback || !('speechSynthesis' in window)) return;
+    // Never play assistant audio while either capture path still owns the microphone.
+    if (mediaStreamRef.current || mediaRecorderRef.current?.state === 'recording' ||
+        mediaRecorderRef.current?.state === 'paused' || speechSessionRef.current) return;
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(message);
+    utterance.rate = 1.05;
+    window.speechSynthesis.speak(utterance);
+  }
+
   const browserSupported = Boolean(getBrowserSpeechConstructor());
   const sarvamStatusKnown = providerStatus !== null;
   const sarvamConfigured = providerStatus?.sarvam?.configured === true;
+  const consentGiven = selectedProvider === 'browser'
+    ? browserConsentGiven
+    : selectedProvider === 'sarvam' && sarvamConsentGiven;
   const busy = [
     RECORDING_STATES.REQUESTING_PERMISSION,
     RECORDING_STATES.RECORDING,
@@ -147,16 +205,58 @@ export default function VoiceDictation({
     })
       .then(async (response) => {
         const result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'Speech provider status unavailable');
+        if (!response.ok) throw new Error(result.error || 'Dictation options are unavailable');
         setProviderStatus(result.providers);
+        const speechEnabled = result.providers?.browser?.enabled === true &&
+          result.providers?.sarvam?.enabled === true;
+        setExternalSpeechEnabled(speechEnabled);
         setStatusError('');
       })
       .catch((error) => {
         if (error.name === 'AbortError') return;
-        setStatusError('Speech provider status is unavailable. Manual transcript entry remains available.');
+        setStatusError('Dictation options are unavailable. Manual transcript entry remains available.');
       });
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    fetchLocalKwsStatus()
+      .then((status) => {
+        if (active) setLocalKwsAvailable(status?.available === true);
+      })
+      .catch(() => {
+        if (active) setLocalKwsAvailable(false);
+      });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    const preferredProvider = speechPreferences?.provider || 'auto';
+    if (preferredProvider === 'auto') {
+      if (providerStatus) {
+        const speechEnabled = providerStatus.browser?.enabled === true &&
+          providerStatus.sarvam?.enabled === true;
+        setSelectedProvider(speechEnabled && providerStatus.sarvam?.configured
+          ? 'sarvam' : getDefaultSpeechProvider(browserSupported && speechEnabled));
+      }
+    } else {
+      setSelectedProvider(preferredProvider);
+    }
+
+    if (LANGUAGE_OPTIONS.some((option) => option.value === speechPreferences?.language)) {
+      setSelectedLanguage(speechPreferences.language);
+    }
+    if (SARVAM_MODES.some((mode) => mode.value === speechPreferences?.transcriptionMode)) {
+      setSelectedMode(speechPreferences.transcriptionMode);
+    }
+  }, [
+    speechPreferences?.provider,
+    speechPreferences?.language,
+    speechPreferences?.transcriptionMode,
+    providerStatus,
+    browserSupported
+  ]);
 
   const stopTimer = useCallback(() => {
     if (timerRef.current) {
@@ -180,10 +280,19 @@ export default function VoiceDictation({
       setElapsedMs(currentElapsed);
       if (
         selectedProvider === 'sarvam' &&
-        currentElapsed >= MAX_SARVAM_SEGMENT_MS &&
+        currentElapsed - clipStart.current >= MAX_SARVAM_SEGMENT_MS &&
         mediaRecorderRef.current?.state === 'recording'
       ) {
-        stopSarvamRecording('limit');
+        if (clips.current.length >= 11) stopSarvamRecording('limit');
+        else {
+          clipStart.current = currentElapsed;
+          const recorder = mediaRecorderRef.current;
+          recorder.stop();
+          try {
+            recorder.start();
+            rotating.current = true;
+          } catch { stopReasonRef.current = 'unexpected'; }
+        }
       }
     }, 250);
   }, [selectedProvider]);
@@ -193,14 +302,27 @@ export default function VoiceDictation({
     mediaStreamRef.current = null;
   }, []);
 
+  function preserveUnconfirmedInterim(sessionId) {
+    const text = interimTranscriptRef.current.trim();
+    interimTranscriptRef.current = '';
+    setInterimTranscript('');
+    if (!text) return;
+    if (!unconfirmedSegmentIdRef.current) {
+      unconfirmedSegmentIdRef.current = `browser-interim:${sessionId}:${Date.now()}`;
+    }
+    setUnconfirmedTranscript((current) => current ? `${current}\n${text}` : text);
+  }
+
   const cancelCurrentSession = useCallback(() => {
     sessionIdRef.current += 1;
+    clips.current = [];
+    preserveUnconfirmedInterim(sessionIdRef.current - 1);
     stopTimer();
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     try {
       speechSessionRef.current?.abort();
-    } catch {}
+    } catch { }
     speechSessionRef.current = null;
     const recorder = mediaRecorderRef.current;
     mediaRecorderRef.current = null;
@@ -210,41 +332,66 @@ export default function VoiceDictation({
       recorder.onstop = null;
       try {
         recorder.stop();
-      } catch {}
+      } catch { }
     }
     audioChunksRef.current = [];
     releaseMediaStream();
+    interimTranscriptRef.current = '';
     setInterimTranscript('');
     setRecordingState(RECORDING_STATES.IDLE);
   }, [releaseMediaStream, stopTimer]);
 
-  useEffect(() => cancelCurrentSession, [
-    patientId,
-    consultationId,
-    hospitalId,
-    cancelCurrentSession
-  ]);
+  useEffect(() => {
+    const providerChanged = previousProviderRef.current !== selectedProvider;
+    previousProviderRef.current = selectedProvider;
+    if (busy && (providerChanged || (selectedProvider !== 'manual' && !consentGiven))) {
+      cancelCurrentSession();
+      setErrorMessage(providerChanged
+        ? 'Dictation provider changed. The active recording was stopped.'
+        : 'Provider consent was revoked. The active recording was stopped.');
+    }
+  }, [busy, cancelCurrentSession, consentGiven, selectedProvider]);
+
+  useEffect(() => {
+    setUnconfirmedTranscript('');
+    unconfirmedSegmentIdRef.current = null;
+    return cancelCurrentSession;
+  }, [patientId, consultationId, hospitalId, cancelCurrentSession]);
 
   const handleProviderFailure = useCallback((sessionId, message) => {
     if (!isCurrentRecordingSession(sessionIdRef.current, sessionId)) return;
+    preserveUnconfirmedInterim(sessionId);
     stopTimer();
     setErrorMessage(message);
-    setInterimTranscript('');
     moveState('FAILED');
   }, [moveState, stopTimer]);
 
   const appendFinalTranscript = useCallback((text, segmentId, source) => {
     if (!text) return;
+    finalTranscriptAvailableRef.current = true;
     onTranscriptChange(
       (current) => appendTranscriptSegment(current, text, segmentId, seenSegmentsRef.current),
       source
     );
+    interimTranscriptRef.current = '';
     setInterimTranscript('');
   }, [onTranscriptChange]);
 
-  const finishSarvamTranscription = useCallback(async (blob, sessionId) => {
+  const triggerAutoExtraction = useCallback((sessionId) => {
+    if (
+      !isCurrentRecordingSession(sessionIdRef.current, sessionId) ||
+      !finalTranscriptAvailableRef.current ||
+      autoExtractedSessionRef.current === sessionId
+    ) return;
+    autoExtractedSessionRef.current = sessionId;
+    onExtractRef.current?.();
+  }, []);
+
+  const finishSarvamTranscription = useCallback(async (blob, sessionId, stopReason) => {
     if (!isCurrentRecordingSession(sessionIdRef.current, sessionId)) return;
-    if (!blob.size) {
+    const pending = [...clips.current, blob];
+    clips.current = [];
+    if (!pending.some(part => part.size)) {
       setErrorMessage('No audio was captured. Previously entered transcript text is unchanged.');
       moveState('FAILED');
       return;
@@ -255,27 +402,38 @@ export default function VoiceDictation({
     const controller = new AbortController();
     abortControllerRef.current = controller;
     try {
-      const result = await transcribeWithSarvam({
-        audioBlob: blob,
-        consultationId,
-        patientId,
-        hospitalId,
-        languageCode: selectedLanguage,
-        mode: selectedMode,
-        signal: controller.signal
-      });
-      if (!isCurrentRecordingSession(sessionIdRef.current, sessionId)) return;
-      if (result.transcript.trim()) {
-        appendFinalTranscript(result.transcript, `sarvam:${sessionId}`, 'sarvam');
-        const detectedLanguage = result.languageCode || selectedLanguage;
-        onSpeechLanguageChange?.(detectedLanguage);
-      } else {
-        setErrorMessage('Sarvam returned no speech for this segment. Existing transcript text is unchanged.');
+      const missing = [];
+      for (const [index, audioBlob] of pending.entries()) {
+        if (controller.signal.aborted || sessionIdRef.current !== sessionId) return;
+        if (!audioBlob.size) { missing.push(index + 1); continue; }
+        try {
+          const result = await transcribeWithSarvam({
+            audioBlob, consultationId, patientId, hospitalId,
+            languageCode: selectedLanguage, mode: selectedMode, signal: controller.signal
+          });
+          if (!isCurrentRecordingSession(sessionIdRef.current, sessionId)) return;
+          const cleanTranscript = removeVoiceControlPhrases(result.transcript);
+          if (cleanTranscript) {
+            appendFinalTranscript(cleanTranscript, `sarvam:${sessionId}:${index}`, 'sarvam');
+            onSpeechLanguageChange?.(result.languageCode || selectedLanguage);
+          } else missing.push(index + 1);
+        } catch (error) {
+          if (controller.signal.aborted || sessionIdRef.current !== sessionId) return;
+          if (pending.length === 1) throw error;
+          missing.push(index + 1);
+        }
       }
+      if (missing.length) {
+        selectProvider('manual');
+        setErrorMessage(`Incomplete transcript. Missing clips: ${missing.join(', ')}. Manual input selected. Add missing speech and analyze again, or choose a microphone in Speech & API Settings.`);
+      }
+      else if (stopReason === 'manual') triggerAutoExtraction(sessionId);
+      else if (stopReason === 'limit') setErrorMessage('Five-minute limit reached. Check the transcript and analyze or continue recording.');
       moveState('COMPLETED');
     } catch (error) {
       if (error.name === 'AbortError' || !isCurrentRecordingSession(sessionIdRef.current, sessionId)) return;
-      setErrorMessage(`${error.message || 'Sarvam transcription failed'}. No provider switch was made; retry or use manual/browser input.`);
+      selectProvider('manual');
+      setErrorMessage(`${error.message || 'External transcription failed'}. Manual input selected. Existing text is safe. Choose a microphone in Speech & API Settings to retry.`);
       moveState('FAILED');
     } finally {
       if (abortControllerRef.current === controller) abortControllerRef.current = null;
@@ -289,16 +447,17 @@ export default function VoiceDictation({
     patientId,
     selectedLanguage,
     selectedMode,
-    stopTimer
+    stopTimer,
+    triggerAutoExtraction
   ]);
 
   function startSarvamRecording() {
     if (!consentGiven) {
-      setErrorMessage('Confirm audio transmission consent before recording with Sarvam.');
+      setErrorMessage('Explicitly consent to send this recording segment to the external speech service before recording.');
       return;
     }
     if (!sarvamConfigured) {
-      setErrorMessage('Sarvam is not configured. Continue with manual input or choose browser speech explicitly.');
+      setErrorMessage('The external speech service is not configured. Continue with manual input or choose browser speech explicitly.');
       return;
     }
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
@@ -309,10 +468,15 @@ export default function VoiceDictation({
 
     const sessionId = ++sessionIdRef.current;
     stopReasonRef.current = 'unexpected';
+    clips.current = [];
+    clipStart.current = 0;
+    rotating.current = false;
+    finalTranscriptAvailableRef.current = false;
     audioChunksRef.current = [];
     elapsedBeforeStartRef.current = 0;
     setElapsedMs(0);
     setErrorMessage('');
+    interimTranscriptRef.current = '';
     setInterimTranscript('');
     moveState('START');
 
@@ -333,6 +497,7 @@ export default function VoiceDictation({
         mediaRecorderRef.current = recorder;
         recorder.onstart = () => {
           if (!isCurrentRecordingSession(sessionIdRef.current, sessionId)) return;
+          if (clipStart.current) return;
           moveState('PERMISSION_GRANTED');
           startTimer(sessionId);
         };
@@ -352,10 +517,17 @@ export default function VoiceDictation({
           stopReasonRef.current = 'error';
           try {
             recorder.stop();
-          } catch {}
+          } catch { }
           releaseMediaStream();
         };
         recorder.onstop = () => {
+          if (sessionIdRef.current !== sessionId) return;
+          if (rotating.current) {
+            rotating.current = false;
+            clips.current.push(new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' }));
+            audioChunksRef.current = [];
+            return;
+          }
           if (mediaRecorderRef.current === recorder) mediaRecorderRef.current = null;
           releaseMediaStream();
           if (!isCurrentRecordingSession(sessionIdRef.current, sessionId)) return;
@@ -369,7 +541,7 @@ export default function VoiceDictation({
             moveState('STOP');
           }
           const audioBlob = new Blob(audioChunks, { type: recorder.mimeType || 'audio/webm' });
-          void finishSarvamTranscription(audioBlob, sessionId);
+          void finishSarvamTranscription(audioBlob, sessionId, reason);
         };
         recorder.start();
       } catch (error) {
@@ -403,7 +575,7 @@ export default function VoiceDictation({
       return;
     }
     if (!browserSupported) {
-      setErrorMessage('This browser does not support Web Speech API. Continue with manual input or configure Sarvam.');
+      setErrorMessage('This browser does not support browser speech recognition. Continue with manual input or choose the external service.');
       moveState('FAILED');
       return;
     }
@@ -411,6 +583,7 @@ export default function VoiceDictation({
     stopReasonRef.current = 'unexpected';
     noSpeechRef.current = false;
     if (!resume) {
+      finalTranscriptAvailableRef.current = false;
       elapsedBeforeStartRef.current = 0;
       setElapsedMs(0);
       moveState('START');
@@ -418,6 +591,7 @@ export default function VoiceDictation({
       moveState('RESUME');
     }
     setErrorMessage('');
+    interimTranscriptRef.current = '';
     setInterimTranscript('');
 
     try {
@@ -430,11 +604,22 @@ export default function VoiceDictation({
           startTimer(sessionId);
         },
         onInterim: (text) => {
-          if (isCurrentRecordingSession(sessionIdRef.current, sessionId)) setInterimTranscript(text);
+          if (isCurrentRecordingSession(sessionIdRef.current, sessionId)) {
+            interimTranscriptRef.current = text;
+            setInterimTranscript(text);
+          }
         },
         onFinal: (text, resultId) => {
           if (isCurrentRecordingSession(sessionIdRef.current, sessionId)) {
-            appendFinalTranscript(text, `browser:${resultId}`, 'browser_web_speech');
+            const command = text.trim().toLocaleLowerCase().replace(/[.,!?]/gu, ' ').replace(/\s+/gu, ' ');
+            if (/\bmediscribe\s+(?:pause|stop|resume)\b/iu.test(command)) {
+              if (/\bmediscribe\s+pause\b/iu.test(command)) handlePause();
+              else if (/\bmediscribe\s+resume\b/iu.test(command)) handleResume();
+              else handleStop();
+              return;
+            }
+            const cleanTranscript = removeVoiceControlPhrases(text);
+            if (cleanTranscript) appendFinalTranscript(cleanTranscript, `browser:${resultId}`, 'browser_web_speech');
           }
         },
         onError: (error) => {
@@ -447,24 +632,35 @@ export default function VoiceDictation({
           stopReasonRef.current = 'error';
           try {
             speechSessionRef.current?.stop('error');
-          } catch {}
+          } catch { }
           handleProviderFailure(sessionId, getSpeechErrorMessage(error));
         },
         onEnded: ({ reason }) => {
           if (!isCurrentRecordingSession(sessionIdRef.current, sessionId)) return;
           stopTimer();
-          setInterimTranscript('');
           if (speechSessionRef.current) speechSessionRef.current = null;
-          if (reason === 'pause' || reason === 'abort') return;
-          if (reason === 'error') return;
+          if (reason === 'abort') {
+            interimTranscriptRef.current = '';
+            setInterimTranscript('');
+            return;
+          }
+          if (reason === 'pause' || reason === 'error') {
+            preserveUnconfirmedInterim(sessionId);
+            return;
+          }
           if (reason === 'stop') {
+            preserveUnconfirmedInterim(sessionId);
             moveState('COMPLETED');
+            triggerAutoExtraction(sessionId);
+            speakConfirmation('Recording stopped. Draft prepared. Please review.');
             return;
           }
           if (noSpeechRef.current) {
+            preserveUnconfirmedInterim(sessionId);
             moveState('COMPLETED');
             return;
           }
+          preserveUnconfirmedInterim(sessionId);
           handleProviderFailure(
             sessionId,
             'Browser speech recognition ended unexpectedly. Captured transcript text is retained; resume or use manual input.'
@@ -476,7 +672,7 @@ export default function VoiceDictation({
     } catch (error) {
       try {
         speechSessionRef.current?.abort();
-      } catch {}
+      } catch { }
       speechSessionRef.current = null;
       handleProviderFailure(sessionId, getRecordingError(error));
     }
@@ -499,7 +695,85 @@ export default function VoiceDictation({
   function handleStart() {
     if (selectedProvider === 'sarvam') startSarvamRecording();
     else if (selectedProvider === 'browser') startBrowserRecognition();
+    else {
+      setErrorMessage('Select Sarvam or Browser dictation in Speech & API Settings to record with your microphone.');
+    }
   }
+
+  useEffect(() => {
+    onRecordingStateChange?.(busy);
+    return () => {
+      onRecordingStateChange?.(false);
+    };
+  }, [busy, onRecordingStateChange]);
+
+  useEffect(() => {
+    if (wakeAutoStartCount > lastWakeAutoStartRef.current) {
+      lastWakeAutoStartRef.current = wakeAutoStartCount;
+      if (!busy) {
+        handleStart();
+      }
+    }
+  });
+
+  // Live local voice commands ("Pause", "Resume", "Stop") during active Sarvam/Browser recording.
+  const isActivelyRecording = recordingState === RECORDING_STATES.RECORDING;
+
+  useEffect(() => {
+    commandActionRefs.current = {
+      recordingState,
+      handlePause,
+      handleResume,
+      handleStop
+    };
+  });
+
+  useEffect(() => {
+    if (!localKwsAvailable || !voiceCommandsEnabled || !isActivelyRecording) {
+      setVoiceCommandNotice('');
+      return;
+    }
+    let cancelled = false;
+    let stopHandle = null;
+    setVoiceCommandNotice('Starting local voice commands…');
+    startLocalKwsListener({
+      mode: 'commands',
+      audioContext: localKwsAudioContext,
+      existingStream: mediaStreamRef.current || null,
+      onCommand: ({ command }) => {
+        if (cancelled) return;
+        const current = commandActionRefs.current;
+        if (command === 'pause' && current.recordingState === RECORDING_STATES.RECORDING) {
+          setVoiceCommandNotice('Voice command "MediScribe pause" detected');
+          current.handlePause?.();
+        } else if (command === 'resume' && current.recordingState === RECORDING_STATES.PAUSED) {
+          setVoiceCommandNotice('Resume manually to continue recording.');
+          current.handleResume?.();
+        } else if (command === 'stop' && (
+          current.recordingState === RECORDING_STATES.RECORDING ||
+          current.recordingState === RECORDING_STATES.PAUSED
+        )) {
+          setVoiceCommandNotice('Voice command "Stop" detected — processing audio...');
+          current.handleStop?.();
+        }
+      },
+      onStatus: (status) => {
+        if (!cancelled && status === 'ready') {
+          setVoiceCommandNotice('Local commands active: say "MediScribe pause" or "MediScribe stop". Resume manually.');
+        }
+      },
+      onError: (error) => {
+        if (!cancelled) setVoiceCommandNotice(`${error?.message || 'Local voice commands unavailable.'} Use manual controls.`);
+      }
+    }).then((handle) => {
+      if (cancelled) handle?.stop?.();
+      else stopHandle = handle?.stop;
+    });
+    return () => {
+      cancelled = true;
+      stopHandle?.();
+    };
+  }, [localKwsAvailable, localKwsAudioContext, voiceCommandsEnabled, isActivelyRecording]);
 
   function handlePause() {
     if (selectedProvider === 'sarvam') {
@@ -532,7 +806,22 @@ export default function VoiceDictation({
       stopTimer();
       moveState('STOP');
       moveState('COMPLETED');
+      triggerAutoExtraction(sessionIdRef.current);
     } else if (selectedProvider === 'browser') stopBrowserRecognition('stop');
+  }
+
+  function handleAppendUnconfirmedTranscript() {
+    const text = unconfirmedTranscript.trim();
+    if (!text) return;
+    const segmentId = unconfirmedSegmentIdRef.current ||
+      `browser-interim:${sessionIdRef.current}:${Date.now()}`;
+    onTranscriptChange(
+      (current) => appendTranscriptSegment(current, text, segmentId, seenSegmentsRef.current),
+      'browser_web_speech'
+    );
+    onExtractRef.current?.();
+    setUnconfirmedTranscript('');
+    unconfirmedSegmentIdRef.current = null;
   }
 
   function handleCancelProcessing() {
@@ -541,14 +830,9 @@ export default function VoiceDictation({
     setRecordingState(RECORDING_STATES.ERROR);
   }
 
-  function handleProviderChange(event) {
-    cancelCurrentSession();
-    setSelectedProvider(event.target.value);
-    setConsentGiven(false);
-    setErrorMessage('');
-    setElapsedMs(0);
-    elapsedBeforeStartRef.current = 0;
-    setRecordingState(RECORDING_STATES.IDLE);
+  function selectProvider(provider) {
+    setSelectedProvider(provider);
+    onSpeechPreferencesChange?.({ ...speechPreferences, provider });
   }
 
   function handleTranscriptEdit(event) {
@@ -560,127 +844,52 @@ export default function VoiceDictation({
   const originLabels = {
     unknown: 'Existing transcript — origin not recorded',
     manual: 'Manual or pasted text (external dictation source is not verifiable)',
-    browser_web_speech: 'Browser Web Speech API',
-    sarvam: 'Sarvam Saaras v4',
+    browser_web_speech: 'Browser speech recognition',
+    sarvam: 'External speech service',
     demo: 'Synthetic demo sample',
     mixed: 'Mixed sources or manually edited speech text'
   };
-  const languageOptions = selectedProvider === 'sarvam'
-    ? LANGUAGE_OPTIONS
-    : BROWSER_LANGUAGE_OPTIONS;
-  const providerLabels = {
-    browser: 'Browser Web Speech API',
-    sarvam: 'Sarvam Saaras v4',
-    manual: 'Manual / pasted input'
-  };
-  const displayedLanguage = languageOptions.find((option) => (
-    option.value === (
-      selectedLanguage === 'unknown' && selectedProvider !== 'sarvam'
-        ? 'en-IN'
-        : selectedLanguage
-    )
+  const displayedLanguage = LANGUAGE_OPTIONS.find((option) => (
+    option.value === (selectedLanguage === 'unknown' && selectedProvider !== 'sarvam' ? 'en-IN' : selectedLanguage)
   ))?.label || 'Language not selected';
 
   return (
     <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm" aria-labelledby="voice-dictation-heading">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h3 id="voice-dictation-heading" className="flex items-center gap-2 text-base font-bold text-slate-900">
             <span aria-hidden="true">🎙️</span> Voice Consultation Dictation
           </h3>
-          <p className="mt-1 text-xs text-slate-500">
-            Speech recognition only creates editable transcript text. It does not create or approve prescriptions.
+          <p className="mt-0.5 text-xs text-slate-500">
+            Start recording → Natural consultation → Stop → Editable draft.
           </p>
         </div>
-        <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-700" role="status" aria-live="polite">
-          {STATE_LABELS[recordingState]}
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-700" role="status" aria-live="polite">
+            {STATE_LABELS[recordingState]}
+          </span>
+        </div>
       </div>
-      <p className="text-[11px] text-slate-600" aria-live="polite">
-        Provider: {providerLabels[selectedProvider]} · Language: {displayedLanguage}
-      </p>
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        <label className="text-xs font-semibold text-slate-700">
-          Speech provider
-          <select
-            value={selectedProvider}
-            onChange={handleProviderChange}
-            disabled={busy}
-            className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600" aria-live="polite">
+        <span>
+          Method: <strong>{selectedProvider === 'sarvam' ? 'Sarvam' : selectedProvider === 'browser' ? 'Browser' : 'Manual'}</strong> · Language: <strong>{displayedLanguage}</strong> · Gemini context consent: <strong>{geminiConsent ? 'Granted for this consultation' : 'Not granted'}</strong>
+        </span>
+        {(selectedProvider === 'sarvam' || selectedProvider === 'browser') && !consentGiven && (
+          <button
+            type="button"
+            onClick={onOpenSpeechSettings}
+            className="font-semibold text-amber-800 underline hover:text-amber-950"
           >
-            <option value="browser" disabled={!browserSupported}>
-              Browser Web Speech API{browserSupported ? '' : ' (unsupported)'}
-            </option>
-            <option value="sarvam">
-              Sarvam Saaras v4{!sarvamStatusKnown ? ' (checking)' : sarvamConfigured ? '' : ' (not configured)'}
-            </option>
-            <option value="manual">Manual / pasted transcript</option>
-          </select>
-        </label>
-
-        <label className="text-xs font-semibold text-slate-700">
-          Spoken language
-          <select
-            value={selectedLanguage === 'unknown' && selectedProvider !== 'sarvam' ? 'en-IN' : selectedLanguage}
-            onChange={(event) => {
-              setSelectedLanguage(event.target.value);
-              onSpeechLanguageChange?.(event.target.value);
-            }}
-            disabled={busy || selectedProvider === 'manual'}
-            className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
-          >
-            {languageOptions.map((option) => (
-              <option key={option.value} value={option.value}>{option.label}</option>
-            ))}
-          </select>
-        </label>
-
-        {selectedProvider === 'sarvam' ? (
-          <label className="text-xs font-semibold text-slate-700">
-            Transcription mode
-            <select
-              value={selectedMode}
-              onChange={(event) => setSelectedMode(event.target.value)}
-              disabled={busy}
-              className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
-            >
-              {SARVAM_MODES.map((mode) => (
-                <option key={mode.value} value={mode.value}>{mode.label}</option>
-              ))}
-            </select>
-          </label>
-        ) : (
-          <div className="rounded-lg bg-slate-50 p-2 text-[11px] text-slate-600">
-            {selectedProvider === 'browser'
-              ? 'Browser transcription behavior and network processing depend on the browser vendor.'
-              : 'No microphone is used. Typing, pasting, and external desktop dictation remain available.'}
-          </div>
+            Grant {selectedProvider === 'sarvam' ? 'Sarvam' : 'microphone'} consent in Speech &amp; API Settings
+          </button>
         )}
       </div>
 
-      {selectedProvider === 'sarvam' && (
-        <p className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-900">
-          Saaras v4 REST supports clips up to 30 seconds. MediScribe records at most 25 seconds per segment.
-          Verbatim is selected by default to reduce normalization. Code-mix mode is available, but mixed-language clinical accuracy and arbitrary mid-sentence language switching have not been validated with live audio.
+      {!externalSpeechEnabled && (
+        <p className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px] text-slate-700" role="status">
+          External speech requests are disabled. Type or paste a transcript; audio is not sent by MediScribe.
         </p>
-      )}
-
-      {(selectedProvider === 'sarvam' || selectedProvider === 'browser') && (
-        <label className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
-          <input
-            type="checkbox"
-            checked={consentGiven}
-            onChange={(event) => setConsentGiven(event.target.checked)}
-            disabled={busy}
-            className="mt-0.5"
-          />
-          <span>
-            {selectedProvider === 'sarvam'
-              ? 'I explicitly permit this recording segment to be sent to Sarvam AI for transcription.'
-              : 'I explicitly permit browser speech recognition to use the microphone; the browser vendor may process audio externally.'}
-          </span>
-        </label>
       )}
 
       <div className="flex flex-wrap items-center gap-2">
@@ -733,7 +942,16 @@ export default function VoiceDictation({
             Microphone active
           </span>
         )}
+        <label className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-slate-600">
+          <input type="checkbox" checked={audioFeedback} onChange={(event) => setAudioFeedback(event.target.checked)} />
+          Spoken confirmations
+        </label>
       </div>
+      {voiceCommandNotice && (
+        <p className="text-[11px] font-medium text-indigo-700" role="status">
+          {voiceCommandNotice}
+        </p>
+      )}
       {selectedProvider === 'sarvam' && recordingState === 'paused' && (
         <p className="text-[11px] text-amber-800" role="status">
           Recording is paused; microphone permission remains active until you stop or leave this consultation.
@@ -742,11 +960,11 @@ export default function VoiceDictation({
 
       {statusError && <p className="text-xs text-amber-800" role="status">{statusError}</p>}
       {selectedProvider === 'sarvam' && !sarvamStatusKnown && !statusError && (
-        <p className="text-xs text-slate-600" role="status">Checking server-side Sarvam configuration...</p>
+        <p className="text-xs text-slate-600" role="status">Checking external transcription availability...</p>
       )}
       {selectedProvider === 'sarvam' && sarvamStatusKnown && !sarvamConfigured && (
         <p className="text-xs text-amber-800" role="status">
-          Sarvam is unavailable until the server is configured with SARVAM_API_KEY. No audio has been sent.
+          External transcription is unavailable because the service is not configured. No audio has been sent.
         </p>
       )}
       {errorMessage && (
@@ -758,6 +976,40 @@ export default function VoiceDictation({
         <p className="rounded-lg bg-blue-50 p-2 text-xs text-blue-800" aria-live="polite">
           Live interim text: {interimTranscript}
         </p>
+      )}
+      {unconfirmedTranscript && (
+        <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3">
+          <label htmlFor="unconfirmed-speech-fragment" className="block text-xs font-semibold text-amber-900">
+            Unconfirmed speech fragment (not yet in the transcript)
+          </label>
+          <textarea
+            id="unconfirmed-speech-fragment"
+            rows={2}
+            value={unconfirmedTranscript}
+            onChange={(event) => setUnconfirmedTranscript(event.target.value)}
+            className="w-full rounded border border-amber-300 bg-white p-2 text-xs text-slate-800"
+          />
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={handleAppendUnconfirmedTranscript}
+              disabled={!unconfirmedTranscript.trim()}
+              className="rounded border border-amber-500 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 disabled:opacity-50"
+            >
+              Append fragment to transcript
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setUnconfirmedTranscript('');
+                unconfirmedSegmentIdRef.current = null;
+              }}
+              className="rounded px-2.5 py-1 text-[11px] font-semibold text-slate-700"
+            >
+              Dismiss fragment
+            </button>
+          </div>
+        </div>
       )}
 
       <div>

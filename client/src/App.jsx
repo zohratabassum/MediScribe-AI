@@ -8,6 +8,29 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [appearance, setAppearance] = useState(() => {
+    try { return localStorage.getItem('mediscribe.appearance') || 'system'; } catch { return 'system'; }
+  });
+
+  useEffect(() => {
+    try { localStorage.setItem('mediscribe.appearance', appearance); } catch { }
+    const root = document.documentElement;
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const apply = () => root.classList.toggle('dark', appearance === 'dark' ||
+      (appearance === 'system' && Boolean(media?.matches)));
+    apply();
+    media?.addEventListener?.('change', apply);
+    const onStorage = (event) => {
+      if (event.key === 'mediscribe.appearance' && event.newValue) {
+        setAppearance(event.newValue);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      media?.removeEventListener?.('change', apply);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [appearance]);
 
   // Restore session on initial load or page refresh
   async function checkSession() {
@@ -67,17 +90,17 @@ export default function App() {
 
   // If unauthenticated, show the Login Page
   if (!user) {
-    return <LoginPage onLoginSuccess={handleLoginSuccess} />;
+    return <LoginPage onLoginSuccess={handleLoginSuccess} appearance={appearance} onAppearanceChange={setAppearance} />;
   }
 
   // Render role-specific dashboard based strictly on database-authenticated role
   switch (user.role) {
     case 'doctor':
-      return <DoctorDashboard user={user} profile={profile} onLogout={handleLogout} />;
+      return <DoctorDashboard user={user} profile={profile} onLogout={handleLogout} appearance={appearance} onAppearanceChange={setAppearance} />;
     case 'patient':
-      return <PatientDashboard user={user} profile={profile} onLogout={handleLogout} />;
+      return <PatientDashboard user={user} profile={profile} onLogout={handleLogout} appearance={appearance} onAppearanceChange={setAppearance} />;
     case 'hospital_admin':
-      return <HospitalDashboard user={user} profile={profile} onLogout={handleLogout} />;
+      return <HospitalDashboard user={user} profile={profile} onLogout={handleLogout} appearance={appearance} onAppearanceChange={setAppearance} />;
     default:
       return (
         <div className="min-h-screen flex flex-col items-center justify-center p-4 bg-slate-50">
